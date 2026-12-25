@@ -112,13 +112,13 @@ REJECTED_FEEDBACK = "Your last line was rejected and did not run; re-check the s
 ANSWER_KEY = "user key_down"
 ANSWER_GRACE_S = 0.1
 RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({36, 76})
-# Windows live: F8 / F9 answer a terminal confirmation without the terminal
-# having focus (VK_F8, VK_F9, act/windows.py VK_NAMES). The input monitor
-# already reports the virtual-key code; these keys produce no character, so
-# they do not type into whatever window is in front. They still reach that
-# window's own F8/F9 binding while the hook is listen-only.
-CONFIRM_YES_VK = frozenset({0x77})
-CONFIRM_NO_VK = frozenset({0x78})
+# Windows live: y / n answer a terminal confirmation without the terminal
+# having focus (VK_Y, VK_N, act/windows.py VK_NAMES). The input monitor
+# already reports the virtual-key code, so the answer is read wherever focus
+# went, and the prompt keeps the project's own [y/N] wording. The monitor is
+# listen-only: the key still reaches the window in front as a character.
+CONFIRM_YES_VK = frozenset({0x59})
+CONFIRM_NO_VK = frozenset({0x4E})
 CONFIRM_KEYS_VK = CONFIRM_YES_VK | CONFIRM_NO_VK
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
@@ -345,7 +345,7 @@ class BrainConfig:
     # like Background's, with the rest of that turn.
     private_drive: bool = False
     # Windows live CLI: the agent moves focus, so the terminal may not be
-    # able to receive the answer to a terminal confirmation. F8 (yes) and F9
+    # able to receive the answer to a terminal confirmation. y (yes) and n
     # (no) from the input monitor answer it instead, without spawning the
     # blocking terminal read (cli.py sets this only for live runs on Windows).
     confirm_keys: bool = False
@@ -847,7 +847,7 @@ class Brain:
         self._answering = False
         self._asked_t = float("inf")
         self._answered_t = float("-inf")
-        # Windows live: F8/F9 answer the open confirmation (see
+        # Windows live: y/n answer the open confirmation (see
         # CONFIRM_KEYS_VK). None: not waiting for a key. The answer is in
         # this Future, a plain bool; the terminal prompt still runs alongside.
         self._confirm_answer: asyncio.Future[bool] | None = None
@@ -980,7 +980,7 @@ class Brain:
         return at < self._answered_t or (keycode in RETURN_KEYCODES and at - self._answered_t < ANSWER_GRACE_S)
 
     def _answer_key(self, keycode: int | None) -> bool:
-        """Did this key answer the open terminal confirmation (F8 yes, F9 no,
+        """Did this key answer the open terminal confirmation (y yes, n no,
         Windows live only)? The monitor reports the virtual-key code; one
         key fills the open Future once and stops the terminal prompt."""
         future = self._confirm_answer
@@ -999,7 +999,7 @@ class Brain:
             # The user is typing the answer to a terminal confirmation (y,
             # Return), or its Return arrived late: not a takeover. The kill
             # switch (Esc twice) and a mouse takeover still stop the line.
-            # On Windows live F8/F9 answer the same prompt by filling the
+            # On Windows live y/n answer the same prompt by filling the
             # Future the prompt is waiting on.
             self._answer_key(keycode)
             self._log("interrupt_ignored", reason=reason)
@@ -1703,9 +1703,9 @@ class Brain:
         """One terminal confirmation (the gate's, or `_ask_to_adopt`'s). While
         it is open the keys the user types are the answer, not a takeover.
         With `cfg.confirm_keys` (Windows live CLI where the agent moves focus)
-        F8/F9 from the input monitor answer it instead: the prompt is printed
-        once and only the Future is awaited, so no blocking terminal read is
-        started. `confirm` still runs without confirm_keys, unchanged."""
+        y/n from the input monitor answer it instead: the same prompt is
+        printed once and only the Future is awaited, so no blocking terminal
+        read is started. `confirm` still runs without confirm_keys, unchanged."""
         self._answering = True
         self._asked_t = time.monotonic()
         future: asyncio.Future[bool] | None = None
@@ -1727,7 +1727,7 @@ class Brain:
             if future is None:
                 ok = await confirm(c, v)
             else:
-                self.print(confirm_prompt(c, v, keys=True))
+                self.print(confirm_prompt(c, v))
                 try:
                     async with asyncio.timeout(CONFIRM_TIMEOUT_S):
                         ok = await future

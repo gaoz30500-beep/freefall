@@ -1078,7 +1078,7 @@ async def _run_async(args, cfg: Config) -> int:
                 dry_run=not live,
                 show_events=not args.quiet,
                 # Windows live: the agent moves focus, so the terminal may not be
-                # able to receive the answer; F8/F9 from the input monitor answer
+                # able to receive the answer; y/n from the input monitor answer
                 # a confirmation instead (Brain._ask_terminal). The monitor is
                 # required for live on Windows (checked above), so it is there.
                 confirm_keys=live and sys.platform == "win32",

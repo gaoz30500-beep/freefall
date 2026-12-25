@@ -2925,17 +2925,15 @@ class SafetyGate:
 
 
 # A terminal confirmation waits this long for an answer; a timeout is a
-# refusal (fail-closed), in the terminal prompt and for the Windows F8/F9 keys.
+# refusal (fail-closed), in the terminal prompt and for the Windows y/n keys.
 CONFIRM_TIMEOUT_S = 60
 
 
-def confirm_prompt(cmd: Command, verdict: Verdict, keys: bool = False) -> str:
+def confirm_prompt(cmd: Command, verdict: Verdict) -> str:
     """The line a terminal confirmation shows before it waits for an answer.
-    `keys`: ask for F8/F9 instead of a typed y/N - the keys answer it without
-    the terminal having focus (Windows live, brain/loop.py `_ask_terminal`),
-    so the prompt must not offer a typed answer the code never reads."""
-    if keys:
-        return f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? (or press F8 to run / F9 to skip) "
+    One wording on every path: the terminal reads the typed y/N, and Windows
+    live (brain/loop.py `_ask_terminal`) reads the same y/n keys from the
+    input monitor instead, so nothing here has to name a key."""
     return f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
 
 

@@ -1,9 +1,10 @@
-"""Windows live: F8/F9 answer a terminal confirmation without focus.
+"""Windows live: y/n answer a terminal confirmation without focus.
 
 The agent may move the foreground window (opening the Start menu, say), so
 the terminal can stop receiving the keys typed at it. On Windows live the
-brain then waits on the input monitor instead: F8 approves, F9 declines, and
-an agent-injected key (tagged) never counts. Offline; fake input only.
+brain then waits on the input monitor instead: y approves, n declines, and
+an agent-injected key (tagged) never counts. The prompt keeps the project's
+own [y/N] wording on every path. Offline; fake input only.
 """
 
 import asyncio
@@ -16,8 +17,8 @@ from freefall.decide.fake import FakeDecider
 from freefall.safety.killswitch import KillSwitch
 from test_brain import make
 
-VK_F8 = 0x77
-VK_F9 = 0x78
+VK_Y = 0x59
+VK_N = 0x4E
 
 
 def run_with_key(monkeypatch, keycode, host="windows", confirm_keys=True, tagged=False):
@@ -67,19 +68,19 @@ def run_with_key(monkeypatch, keycode, host="windows", confirm_keys=True, tagged
     return result, backend, printed, asked, brain
 
 
-def test_f8_approves_the_confirmation_without_a_terminal(monkeypatch):
-    result, backend, printed, asked, brain = run_with_key(monkeypatch, VK_F8)
+def test_y_approves_the_confirmation_without_a_terminal(monkeypatch):
+    result, backend, printed, asked, brain = run_with_key(monkeypatch, VK_Y)
     prompt = next(line for line in printed if "[confirm]" in line)
-    assert "F8" in prompt and "F9" in prompt
-    assert "[y/N]" not in prompt, "the key path must not offer a typed answer"
+    assert "[y/N]" in prompt, "the Windows live path asks the project's own y/N"
+    assert "F8" not in prompt and "F9" not in prompt
     assert asked == [], "the blocking terminal prompt must not run"
     assert "".join(e.text for e in backend.posted if e.kind == "unicode") == "sample"
     assert result.timings[0].extra["verdict"] == "allow"
     assert brain.takeovers == 0
 
 
-def test_f9_declines_and_nothing_is_posted(monkeypatch):
-    result, backend, printed, asked, brain = run_with_key(monkeypatch, VK_F9)
+def test_n_declines_and_nothing_is_posted(monkeypatch):
+    result, backend, printed, asked, brain = run_with_key(monkeypatch, VK_N)
     assert backend.posted == []
     assert asked == []
     assert result.timings[0].extra["verdict"] == "deny"
@@ -96,9 +97,9 @@ def test_another_key_neither_approves_nor_declines(monkeypatch):
 
 
 def test_an_agent_injected_key_never_approves(monkeypatch):
-    # A tagged F8 is our own injected input: the monitor drops it, so it
+    # A tagged y is our own injected input: the monitor drops it, so it
     # never reaches the brain and the line is not approved.
-    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_F8, tagged=True)
+    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_Y, tagged=True)
     assert backend.posted == []
     assert asked == []
     assert result.timings[0].extra["verdict"] == "deny"
@@ -106,20 +107,20 @@ def test_an_agent_injected_key_never_approves(monkeypatch):
 
 def test_off_windows_the_confirmation_callback_still_runs(monkeypatch):
     # macOS has its own answer path: confirm_keys changes nothing there.
-    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_F8, host="macos")
+    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_Y, host="macos")
     assert asked == ["type"]
     assert backend.posted == []
 
 
 def test_the_terminal_prompt_still_asks_for_y_or_n(monkeypatch):
     # The keyboard path is unchanged: the same question, and no key named.
-    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_F8, host="macos")
+    result, backend, printed, asked, _ = run_with_key(monkeypatch, VK_Y, host="macos")
     prompt = next(line for line in printed if "[confirm]" in line)
     assert "[y/N]" in prompt
     assert "F8" not in prompt and "F9" not in prompt
 
 
-def test_the_key_sets_are_the_windows_f8_and_f9():
-    assert CONFIRM_YES_VK == frozenset({VK_F8})
-    assert CONFIRM_NO_VK == frozenset({VK_F9})
+def test_the_key_sets_are_the_windows_y_and_n():
+    assert CONFIRM_YES_VK == frozenset({VK_Y})
+    assert CONFIRM_NO_VK == frozenset({VK_N})
     assert CONFIRM_KEYS_VK == CONFIRM_YES_VK | CONFIRM_NO_VK
