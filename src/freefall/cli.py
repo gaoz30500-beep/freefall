@@ -1167,6 +1167,16 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    if live:
+        # Public #3172: on Windows, open "msedge.exe" brings a running app's
+        # window back, minimized or behind, without a taskbar click or the
+        # Start menu (act/executor.py, act/focus.py). Elsewhere the front app
+        # has no such lookup and `open` keeps needing the app client.
+        from .act.focus import make_front_app as _make_front_app
+
+        _opener = _make_front_app()
+        executor.open_app_named = getattr(_opener, "open_named", None)
+
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:

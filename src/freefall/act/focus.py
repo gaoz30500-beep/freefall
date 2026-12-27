@@ -385,6 +385,13 @@ WINDOWS_FRAME_HOSTS = frozenset({"applicationframehost.exe"})
 CORE_WINDOW_CLASS = "Windows.UI.Core.CoreWindow"
 
 
+def _exe_key(name: str) -> str:
+    """How `open "Name"` is compared with an executable: case, spaces and a
+    trailing `.exe` do not matter (`msedge`, `MSEDGE.EXE`, `msedge.exe`)."""
+    key = (name or "").strip().lower()
+    return key[: -len(".exe")] if key.endswith(".exe") else key
+
+
 class WindowsFrontApp:
     """The foreground window's process (user32). Windows lets only the
     process that owns the foreground, or one attached to its input thread,
@@ -442,6 +449,50 @@ class WindowsFrontApp:
 
     def open_app(self, pid: int) -> bool:
         return False
+
+    def open_named(self, name: str) -> tuple[int, int] | None:
+        """`open "msedge.exe"` on Windows: bring a running app to the front by
+        its executable name, restored if it is minimized. The name is compared
+        as the prompt writes it: case, spaces and the `.exe` suffix do not
+        matter, and a bare name also matches `name.exe`. A Store app is
+        matched by the executable it hosts, not by its frame host (#870).
+        Returns the window it brought forward, None when no window of that app
+        is running or it did not come."""
+        try:
+            win = self._named_window(_exe_key(name))
+            if win is None:
+                return None
+            return win if self.activate_window(*win) else None
+        except Exception:
+            return None
+
+    def _named_window(self, key: str) -> tuple[int, int] | None:
+        """The topmost visible unowned app window (EnumWindows goes top down)
+        of a process whose executable is `key`, or of a Store app it hosts."""
+        if not key:
+            return None
+        w = _win32()
+        found = []
+
+        def visit(hwnd, _):
+            if not w.user32.IsWindowVisible(hwnd) or w.user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            if not self._app_window(hwnd):
+                return True
+            pid = self._pid_of(hwnd)
+            if pid is None:
+                return True
+            if _exe_key(self.bundle_id(pid) or "") == key:
+                found.append((int(hwnd), pid))
+                return False
+            hosted = self.hosted_pid(hwnd, pid)
+            if hosted is not None and _exe_key(self.bundle_id(hosted) or "") == key:
+                found.append((int(hwnd), pid))
+                return False
+            return True
+
+        w.user32.EnumWindows(w.enum_proc(visit), 0)
+        return found[0] if found else None
 
     def bundle_id(self, pid: int) -> str | None:
         """The executable's file name, lowercased (`notepad.exe`)."""

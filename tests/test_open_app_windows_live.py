@@ -1,0 +1,97 @@
+"""Public #3172: a Windows live run can bring a running app's window forward
+with `open "msedge.exe"`, instead of needing the Freefall app client.
+
+The app the task needs is often behind the terminal or minimized. A taskbar
+click is refused (it lands on no app window) and the Start menu closes when
+the user clicks the terminal to answer, so neither reaches the app; `open`
+does, and nothing is typed into a window that was not checked.
+"""
+
+import asyncio
+
+import pytest
+
+from freefall.act.executor import Executor
+from freefall.act.focus import _exe_key
+from freefall.act.quartz import DryRunBackend
+from freefall.brain.prompt import system_prompt
+from freefall.clock import SessionClock
+from freefall.commands import parse_line
+
+
+def run(cmd, opener):
+    executor = Executor(DryRunBackend(), SessionClock(), live=True)
+    executor.open_app_named = opener
+    return asyncio.run(executor.execute(parse_line(cmd), None))
+
+
+def test_open_brings_a_running_app_forward():
+    seen = []
+
+    def opener(name):
+        seen.append(name)
+        return (66064, 4020)  # (window, pid) of the window it brought forward
+
+    res = run('open "msedge.exe"', opener)
+    assert seen == ["msedge.exe"]
+    assert res.error is None
+    assert res.opened_app == "msedge.exe"
+    assert res.opened_kind == "app"
+    assert res.posted_t is not None
+
+
+def test_open_of_an_app_with_no_window_teaches_and_types_nothing():
+    res = run('open "msedge.exe"', lambda name: None)
+    assert res.opened_app is None
+    assert res.opened_kind is None
+    assert "no window of that app is running" in res.error
+    assert "nothing was typed" in res.error
+    assert res.events == []
+
+
+@pytest.mark.parametrize("cmd", ['open "https://example.com"', 'open "mailto:user@example.com"'])
+def test_a_link_still_needs_the_app_client(cmd):
+    # A link names a resource, not an app window: opening it is the client's.
+    res = run(cmd, lambda name: (66064, 4020))
+    assert res.error == "open needs the Freefall app client"
+
+
+def test_without_the_windows_lookup_open_keeps_needing_the_app_client():
+    res = run('open "msedge.exe"', None)
+    assert res.error == "open needs the Freefall app client"
+
+
+def test_dry_run_opens_nothing():
+    executor = Executor(DryRunBackend(), SessionClock(), live=False)
+    executor.open_app_named = lambda name: (66064, 4020)
+    res = asyncio.run(executor.execute(parse_line('open "msedge.exe"'), None))
+    assert res.error is None and res.opened_app is None and res.events == []
+
+
+@pytest.mark.parametrize(
+    "typed, key",
+    [
+        ("msedge", "msedge"),
+        ("msedge.exe", "msedge"),
+        ("MSEDGE.EXE", "msedge"),
+        ("  Microsoft Edge ", "microsoft edge"),
+        ("", ""),
+    ],
+)
+def test_the_app_name_is_compared_as_the_prompt_writes_it(typed, key):
+    assert _exe_key(typed) == key
+
+
+def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
+    for app_client in (False, True):
+        prompt = system_prompt(platform="windows", app_client=app_client)
+        assert 'open "msedge.exe"' in prompt
+        assert "Do not click the taskbar for it" in prompt
+        assert "press win and search for the app" in prompt
+
+
+def test_the_macos_terminal_prompt_is_unchanged():
+    # The terminal runner on macOS still has no open command (public #3172).
+    prompt = system_prompt(platform="macos")
+    assert "cmd+space opens Spotlight" in prompt
+    assert 'open "msedge.exe"' not in prompt

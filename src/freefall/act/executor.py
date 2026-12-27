@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -17,6 +18,8 @@ from .keys import KEY_CODES
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+# A link or a draft names a resource, not an app to bring to the front.
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:(//)?")
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -85,12 +88,39 @@ class Executor:
         self.killswitch = killswitch or KillSwitch()
         self.live = live
         self.user_event_count: Callable[[], int] | None = None
+        # Windows live: `open "msedge.exe"` brings a running app to the front.
+        # Set by the runner when the front app can find windows by executable
+        # (act/focus.WindowsFrontApp.open_named); None everywhere else, where
+        # `open` still needs the Freefall app client.
+        self.open_app_named: Callable[[str], object] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
         self.release_errors: list[str] = []
+
+    async def _open_live(self, cmd: Command, res: ExecResult) -> ExecResult:
+        """`open` without the app client. An app is brought to the front by
+        its executable name when the front app can find it (Windows); a URL or
+        a draft is still the app client's to open, and so is an app no window
+        of is running: nothing is guessed and nothing is typed."""
+        text = str(cmd.args.get("text", "")).strip()
+        if _SCHEME.match(text) or self.open_app_named is None:
+            res.error = "open needs the Freefall app client"
+            return res
+        win = await asyncio.to_thread(self.open_app_named, text)
+        if win is None:
+            res.error = (
+                f'open "{text}": no window of that app is running, so nothing was brought to the front '
+                "and nothing was typed. Start the app another way, or write the name as the prompt "
+                "writes it for apps (the executable's name)."
+            )
+            return res
+        res.posted_t = self.clock.now()
+        res.opened_app = text
+        res.opened_kind = "app"
+        return res
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -99,9 +129,7 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the Freefall app client.
-            res.error = "open needs the Freefall app client"
-            return res
+            return await self._open_live(cmd, res)
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the Freefall app client"
             return res
