@@ -1136,6 +1136,12 @@ async def _run_async(args, cfg: Config) -> int:
         decider_spec = "local"
     decider = get_decider(decider_spec, cfg)
     out(f"provider={provider.name} decider={getattr(decider, 'name', decider_spec)}")
+    if getattr(decider, "name", decider_spec) == "local":
+        # The offline decider answers predicates with fixed values (step_done
+        # 0.5, needs_replan 0.1), so the done/replan thresholds can never
+        # fire: unless the model writes done itself, the run ends at
+        # max_turns with no summary.
+        out("offline decider: step_done/needs_replan unavailable, runs end at max_turns")
     consent_ok, _ = ensure_whole_screen_consent(
         provider.name,
         cfg,
