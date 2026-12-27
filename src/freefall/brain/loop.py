@@ -7575,6 +7575,63 @@ class Brain:
         self._log("screen_moved_skipped", line=cmd.verb, kind=moved["kind"])
         self._finish_timing(timing)
 
+    async def _start_from_search(self, cmd: Command, frame: Frame) -> bool:
+        """`open` found no window of the app (Windows live, public #3172): ask
+        once, then start the app from the Start menu in one go.
+
+        The answer is given *before* the Start menu opens, so clicking the
+        terminal to answer cannot close the search this line needs: asked one
+        line at a time, `press return` in the Start menu was refused with
+        `transient_target_closed` the moment the user clicked the terminal to
+        answer (run `20261227-130707`). One yes covers `press win`, the name
+        and `press return`; nothing else runs in between."""
+        confirm = self.gate.confirm
+        if confirm is None or self.cfg.app_client or self.front_app is None:
+            return False
+        if not self._answers_at_terminal():
+            return False
+        app = str(cmd.args.get("text", "")).strip().strip('"')
+        if not app or SCHEME.match(app):
+            return False
+        name = app[:-4] if app.lower().endswith(".exe") else app
+        v = Verdict(
+            "confirm",
+            f"start it from the Start menu: press win, type {name}, press return",
+            into="the Start menu search",
+        )
+        ok = False
+        try:
+            ok = bool(await self._ask_terminal(confirm, cmd, v))
+        finally:
+            self._log("confirm_asked", line=cmd.as_written, ok=ok)
+        if not ok:
+            return False
+        steps = (("press win", 800), (f'type "{name}"', 1000), ("press return", 2000))
+        for line, wait_ms in steps:
+            if self.killswitch.stopped or self.interrupted.is_set():
+                return False
+            f = self.ring.newest() or frame
+            sub = parse_line(line, width=f.width, height=f.height)
+            if not isinstance(sub, Command):
+                continue
+            res = await self.executor.execute(
+                _flagged(sub, Verdict("allow", "yes to the Start menu search")), f
+            )
+            self._log("start_search", line=line, error=res.error)
+            if res.error:
+                return False
+            await asyncio.sleep(wait_ms / 1000)
+        self._refocus_due = True
+        await self._retarget(cmd)
+        front = self._refocus_target
+        if front is None or front == self._answered_in:
+            # Nothing came forward: the search did not start the app, so the
+            # run is not told it did.
+            self.print(f"  the Start menu search started nothing for {name}")
+            return False
+        self.print(f"  STARTED {name} from the Start menu")
+        return True
+
     async def _dispatch(
         self,
         cmd: Command,
@@ -8537,7 +8594,18 @@ class Brain:
                 # reason in front of the model (open on Windows when no window
                 # of that app is running yet, public #3172).
                 self._refused_turn = True
-                self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+                started = cmd.verb == "open" and await self._start_from_search(cmd, frame)
+                if started:
+                    # One yes started it: the model does not need to search the
+                    # Start menu itself (and must not ask again).
+                    timing.extra.pop("error", None)
+                    timing.extra["started_from_search"] = True
+                    self.feedback.append(
+                        f'{cmd.as_written} found no window of that app; it was started from '
+                        f"the Start menu with the user's yes. The next screenshot shows it."
+                    )
+                else:
+                    self.feedback.append(f"{cmd.as_written} failed: {res.error}")
                 self._finish_timing(timing)
                 return
             if cmd.verb == "hold" and not self._may_have_sent(cmd, res.error) and cmd.args["key"] not in held:
