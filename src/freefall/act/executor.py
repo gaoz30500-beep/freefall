@@ -97,6 +97,10 @@ class Executor:
         # (act/focus.WindowsFrontApp.open_named); None everywhere else, where
         # `open` still needs the Freefall app client.
         self.open_app_named: Callable[[str], object] | None = None
+        # Windows live: the words the Start menu finds an app by, from its exe
+        # name or display name (act/focus.start_app_search: "calc.exe" ->
+        # 计算器, public #3172). None: the exe name is typed as it is.
+        self.start_app_search: Callable[[str], str | None] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.

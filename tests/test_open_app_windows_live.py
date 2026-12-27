@@ -86,14 +86,40 @@ def test_the_app_name_is_compared_as_the_prompt_writes_it(typed, key):
     assert _exe_key(typed) == key
 
 
+def test_a_start_app_is_matched_by_exe_name_or_display_name(monkeypatch):
+    from freefall.act import focus
+
+    apps = (
+        ("Microsoft Edge", "MSEdge"),
+        ("Google Chrome", "Chrome"),
+        ("计算器", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        ("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+    )
+    assert focus.match_start_app("calc.exe", apps) == "计算器"
+    assert focus.match_start_app("chrome.exe", apps) == "Google Chrome"
+    assert focus.match_start_app("MSEDGE.EXE", apps) == "Microsoft Edge"
+    assert focus.match_start_app("Notepad", apps) == "Notepad"
+    assert focus.match_start_app("nonexistent.exe", apps) is None
+    assert focus.match_start_app("", apps) is None
+    # The Start-apps lookup is injected on Windows live; without it (or when
+    # it finds nothing) the exe stem is typed as before.
+    monkeypatch.setattr(focus, "start_apps", lambda: ())
+    assert focus.start_app_search("calc.exe") is None
+
+
 def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
     for app_client in (False, True):
         prompt = system_prompt(platform="windows", app_client=app_client)
         assert 'open "<its exe name>"' in prompt
         # The example must not read as "always Edge": a browser that is
-        # already open is that browser, not another one.
+        # already open is that browser, not another one, when the task names
+        # no browser (even if another is the system default); a browser the
+        # task names by name is the one to use.
         assert "chrome.exe for Chrome" in prompt
+        assert "When the task does not name the app" in prompt
+        assert "even if another is the system default" in prompt
         assert "a browser already in the taskbar is that browser" in prompt
+        assert "An app the task names by name is the one to use" in prompt
         assert "Do not click the taskbar for it" in prompt
         assert "do not press win and search yourself" in prompt
 

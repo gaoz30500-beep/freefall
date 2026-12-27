@@ -450,6 +450,15 @@ UNLISTED_CLICK_HOLD_S = 0.5
 # The most the next look waits for a frame that arrived after the last input's
 # acknowledgement, when the settle ended on one from before it (Brain._hold_until_after_ack).
 AFTER_ACK_FRAME_S = 0.5
+
+# Starting an app from the Start menu after `open` found no window of it
+# (_start_from_search, Windows live): how long to wait for the Start search
+# to be in front before typing the name, and for the started app's window to
+# come forward after Return (each poll sleeps START_WAIT_POLL_S, the tests
+# patch asyncio.sleep).
+START_SEARCH_WAIT_TRIES = 10  # x 0.2 s = 2 s
+START_APP_WAIT_TRIES = 40  # x 0.2 s = 8 s
+START_WAIT_POLL_S = 0.2
 # Apps a pending click is never typed into, without asking (lower case):
 # password, authorization and Touch ID sheets, Gatekeeper and other system
 # dialogs, notification alerts. CoreServicesUIAgent's real id is
@@ -7575,7 +7584,7 @@ class Brain:
         self._log("screen_moved_skipped", line=cmd.verb, kind=moved["kind"])
         self._finish_timing(timing)
 
-    async def _start_from_search(self, cmd: Command, frame: Frame) -> bool:
+    async def _start_from_search(self, cmd: Command, frame: Frame) -> bool | None:
         """`open` found no window of the app (Windows live, public #3172): ask
         once, then start the app from the Start menu in one go.
 
@@ -7584,16 +7593,35 @@ class Brain:
         line at a time, `press return` in the Start menu was refused with
         `transient_target_closed` the moment the user clicked the terminal to
         answer (run `20261227-130707`). One yes covers `press win`, the name
-        and `press return`; nothing else runs in between."""
+        and `press return`; nothing else runs in between.
+
+        True: the app's window came forward and is recorded as the next
+        keyboard line's target (never the terminal the user answered in).
+        False: the prompt was answered and start was declined, or the search
+        brought nothing forward; the prompt's target is dropped
+        (`_drop_prompt_target`), so the next keyboard line is refused
+        (`no_target`) rather than sent to the terminal. None: not attempted
+        here (no terminal answer, app client, a link)."""
         confirm = self.gate.confirm
         if confirm is None or self.cfg.app_client or self.front_app is None:
-            return False
+            return None
         if not self._answers_at_terminal():
-            return False
+            return None
         app = str(cmd.args.get("text", "")).strip().strip('"')
         if not app or SCHEME.match(app):
-            return False
-        name = app[:-4] if app.lower().endswith(".exe") else app
+            return None
+        exe = app[:-4] if app.lower().endswith(".exe") else app
+        # The words the Start menu finds the app by: from Get-StartApps when
+        # the runner injected that lookup (Windows live: "calc.exe" ->
+        # 计算器, "chrome.exe" -> Google Chrome); else the exe name.
+        finder = getattr(self.executor, "start_app_search", None)
+        words = None
+        if callable(finder):
+            try:
+                words = await asyncio.to_thread(finder, app)
+            except Exception:
+                words = None
+        name = (words or exe).strip() or exe
         v = Verdict(
             "confirm",
             f"start it from the Start menu: press win, type {name}, press return",
@@ -7605,32 +7633,136 @@ class Brain:
         finally:
             self._log("confirm_asked", line=cmd.as_written, ok=ok)
         if not ok:
+            self._drop_prompt_target(cmd)
             return False
-        steps = (("press win", 800), (f'type "{name}"', 1000), ("press return", 2000))
-        for line, wait_ms in steps:
+        steps = [("press win", 0.0), (f'type "{name}"', 1.0), ("press return", 0.0)]
+        known_pids: set[int] | None = None
+        for line, wait_s in steps:
             if self.killswitch.stopped or self.interrupted.is_set():
+                self._drop_prompt_target(cmd)
                 return False
             f = self.ring.newest() or frame
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command):
-                continue
-            res = await self.executor.execute(
-                _flagged(sub, Verdict("allow", "yes to the Start menu search")), f
-            )
+                self._drop_prompt_target(cmd)
+                return False
+            if line == "press return":
+                # The pool of app windows before the launch: a new pid in
+                # front afterwards is the app the search started, even when
+                # its exe name is unknown to the lookup (Store apps).
+                known_pids = await self._app_window_pids()
+            res = await self.executor.execute(_flagged(sub, Verdict("allow", "yes to the Start menu search")), f)
             self._log("start_search", line=line, error=res.error)
             if res.error:
+                self._drop_prompt_target(cmd)
                 return False
-            await asyncio.sleep(wait_ms / 1000)
-        self._refocus_due = True
-        await self._retarget(cmd)
-        front = self._refocus_target
-        if front is None or front == self._answered_in:
+            if line == "press win" and not await self._wait_search_front():
+                # Nothing showed the search in front: typing now would land
+                # in the window that had focus before (the terminal).
+                self._log("start_search", line="search_not_in_front")
+                self._drop_prompt_target(cmd)
+                return False
+            if wait_s:
+                await asyncio.sleep(wait_s)
+        if not await self._wait_started_app(cmd, app, known_pids):
             # Nothing came forward: the search did not start the app, so the
             # run is not told it did.
             self.print(f"  the Start menu search started nothing for {name}")
+            self._drop_prompt_target(cmd)
             return False
         self.print(f"  STARTED {name} from the Start menu")
         return True
+
+    async def _app_window_pids(self) -> set[int] | None:
+        """The top-level app windows' process ids now, for `_wait_started_app`'s
+        new-window fallback; None when the front reader cannot list them."""
+        reader = getattr(self.front_app, "app_window_pids", None)
+        if not callable(reader):
+            return None
+        try:
+            pids = await asyncio.to_thread(reader)
+        except Exception:
+            return None
+        return {int(pid) for pid in pids} if pids is not None else None
+
+    async def _wait_search_front(self) -> bool:
+        """Wait until the Start menu or its search is the surface in front
+        (transient_front "search", Windows live), so the name is typed into
+        the search and not into the window that had focus before."""
+        for _ in range(START_SEARCH_WAIT_TRIES):
+            if self.killswitch.stopped or self.interrupted.is_set():
+                return False
+            if await asyncio.to_thread(self._front_kind) == "search":
+                return True
+            await asyncio.sleep(START_WAIT_POLL_S)
+        return False
+
+    async def _wait_started_app(self, cmd: Command, app: str, known_pids: set[int] | None = None) -> bool:
+        """After the search's Return: wait for the app's window to come
+        forward and record it as the target of the next keyboard line, never
+        the terminal the user answered in. The window is looked up by
+        executable name when the runner has that lookup (Windows live:
+        Executor.open_app_named, which also activates it). Fallback, for apps
+        the exe-name lookup cannot name (a Store app, a localized app): the
+        app in front when it is a new pid (not in `known_pids`, the app
+        windows before the Return), is not the terminal answered in and shows
+        no transient surface (`_front_kind()` None); it is recorded with
+        `via="new_window"`. Without `app_window_pids` (a reader that cannot
+        list windows), a non-transient app other than the terminal in front
+        is taken as before. False when nothing came forward in
+        START_APP_WAIT_TRIES polls; the caller then drops the prompt's target,
+        so the next keyboard line is refused instead of sent to the terminal
+        or a stray surface."""
+        lookup = getattr(self.executor, "open_app_named", None)
+        answered_in = self._answered_in
+        for _ in range(START_APP_WAIT_TRIES):
+            if self.killswitch.stopped or self.interrupted.is_set():
+                return False
+            pid: int | None = None
+            via = ""
+            if callable(lookup):
+                try:
+                    win = await asyncio.to_thread(lookup, app)
+                except Exception:
+                    win = None
+                if isinstance(win, (tuple, list)) and len(win) == 2 and isinstance(win[1], int):
+                    pid = int(win[1])
+            if pid is None:
+                front, kind = await asyncio.to_thread(self._read_front)
+                if front is not None and front != answered_in and kind is None:
+                    if known_pids is None or front not in known_pids:
+                        pid, via = front, "new_window"
+            if pid is not None and pid != answered_in:
+                front = await asyncio.to_thread(self.front_app.front_pid)
+                if front == pid:
+                    self._refocus_target = pid
+                    self._target_kind = None
+                    self._target_pending = False
+                    self._bound = None
+                    self._off_task = False
+                    self._unbound_win = None
+                    self._refocus_due = True
+                    fields = {"line": cmd.verb, "result": "started_from_search", "pid": pid}
+                    if via:
+                        fields["via"] = via
+                    self._log("refocus", **fields)
+                    return True
+            await asyncio.sleep(START_WAIT_POLL_S)
+        return False
+
+    def _drop_prompt_target(self, cmd: Command) -> None:
+        """The prompt asked to start the app and nothing was started (the
+        user declined, or the search brought nothing forward): drop the
+        prompt's recorded target, as `_ask_to_adopt` does on a no. With no
+        target the next keyboard line is refused (`no_target`), never sent
+        to the terminal the user answered in."""
+        self._refocus_target = None
+        self._target_kind = None
+        self._target_pending = False
+        self._bound = None
+        self._off_task = False
+        self._unbound_win = None
+        self._log("refocus", line=cmd.verb, result="start_target_dropped")
 
     async def _dispatch(
         self,
@@ -8594,8 +8726,8 @@ class Brain:
                 # reason in front of the model (open on Windows when no window
                 # of that app is running yet, public #3172).
                 self._refused_turn = True
-                started = cmd.verb == "open" and await self._start_from_search(cmd, frame)
-                if started:
+                outcome = cmd.verb == "open" and await self._start_from_search(cmd, frame)
+                if outcome is True:
                     # One yes started it: the model does not need to search the
                     # Start menu itself (and must not ask again).
                     timing.extra.pop("error", None)
@@ -8603,6 +8735,15 @@ class Brain:
                     self.feedback.append(
                         f'{cmd.as_written} found no window of that app; it was started from '
                         f"the Start menu with the user's yes. The next screenshot shows it."
+                    )
+                elif outcome is False:
+                    # The prompt was answered and nothing was started: the
+                    # user declined, or the search brought nothing forward.
+                    # The next keyboard line is refused (no_target), never
+                    # sent to the terminal.
+                    self.feedback.append(
+                        f"{cmd.as_written} was not started from the Start menu: the user did not "
+                        "confirm it or the search brought nothing forward. Nothing was typed."
                     )
                 else:
                     self.feedback.append(f"{cmd.as_written} failed: {res.error}")

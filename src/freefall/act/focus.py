@@ -27,6 +27,7 @@ bind a keyboard line to the window the planner's last click landed on
 from __future__ import annotations
 
 import functools
+import json
 import re
 import subprocess
 import sys
@@ -392,6 +393,82 @@ def _exe_key(name: str) -> str:
     return key[: -len(".exe")] if key.endswith(".exe") else key
 
 
+def _start_key(text: str) -> str:
+    """A Start app name, AppID or `open` argument as one comparable key:
+    case, spaces, punctuation and a trailing `.exe` do not matter."""
+    return "".join(ch for ch in _exe_key(text) if ch.isalnum())
+
+
+def match_start_app(query: str, apps) -> str | None:
+    """The `Name` (the words the Windows Start menu finds it by) of the Start
+    app that matches an `open` argument (an exe name like `calc.exe` or a
+    display name like `Microsoft Edge`), or None when no app matches and the
+    caller keeps the exe name. Exact matches of the AppID or Name (case,
+    spaces and `.exe` ignored) win; then an AppID that contains the query
+    (`calc` in `Microsoft.WindowsCalculator_...`, public #3172: the localized
+    Start search finds 计算器, not "calc"); then a Name that contains it.
+    Queries shorter than 3 characters only match exactly."""
+    q = _start_key(query)
+    if not q:
+        return None
+    rows = [(str(name or ""), str(appid or "")) for name, appid in apps]
+    for name, appid in rows:
+        if q in (_start_key(appid), _start_key(name)):
+            return name or None
+    if len(q) >= 3:
+        for name, appid in rows:
+            if q in _start_key(appid):
+                return name or None
+        for name, appid in rows:
+            if q in _start_key(name):
+                return name or None
+    return None
+
+
+@functools.cache
+def start_apps() -> tuple[tuple[str, str], ...]:
+    """Windows: the Start menu's apps as (Name, AppID) pairs, from the shell's
+    Get-StartApps (PowerShell, read once per process). Empty off Windows or on
+    any error. The Name is the localized words the Start search matches."""
+    if sys.platform != "win32":
+        return ()
+    try:
+        script = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "$a = @(Get-StartApps | ForEach-Object { @{ Name = $_.Name; AppID = $_.AppID } }); "
+            "ConvertTo-Json -InputObject $a -Compress"
+        )
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if done.returncode != 0:
+            return ()
+        text = done.stdout.decode("utf-8", "replace").strip()
+        data = json.loads(text) if text else []
+        if isinstance(data, dict):
+            data = [data]
+        return tuple(
+            (str(row.get("Name") or ""), str(row.get("AppID") or ""))
+            for row in data
+            if isinstance(row, dict)
+        )
+    except Exception:
+        return ()
+
+
+def start_app_search(query: str) -> str | None:
+    """The words the Windows Start menu finds `query` (an exe name or display
+    name) by, from `Get-StartApps`; None when no Start app matches (the
+    caller keeps the exe name). Off Windows or on any error: None."""
+    try:
+        return match_start_app(query, start_apps())
+    except Exception:
+        return None
+
+
 class WindowsFrontApp:
     """The foreground window's process (user32). Windows lets only the
     process that owns the foreground, or one attached to its input thread,
@@ -493,6 +570,28 @@ class WindowsFrontApp:
 
         w.user32.EnumWindows(w.enum_proc(visit), 0)
         return found[0] if found else None
+
+    def app_window_pids(self) -> set[int]:
+        """The process ids of the top-level app windows on the desktop now
+        (visible, unowned, `_app_window`): the pool a Start-menu launch adds a
+        new pid to (Brain._wait_started_app's new-window fallback). Empty on
+        any error."""
+        try:
+            w = _win32()
+            pids: set[int] = set()
+
+            def visit(hwnd, _):
+                if w.user32.IsWindowVisible(hwnd) and not w.user32.GetWindow(hwnd, GW_OWNER):
+                    if self._app_window(hwnd):
+                        pid = self._pid_of(hwnd)
+                        if pid is not None:
+                            pids.add(int(pid))
+                return True
+
+            w.user32.EnumWindows(w.enum_proc(visit), 0)
+            return pids
+        except Exception:
+            return set()
 
     def bundle_id(self, pid: int) -> str | None:
         """The executable's file name, lowercased (`notepad.exe`)."""

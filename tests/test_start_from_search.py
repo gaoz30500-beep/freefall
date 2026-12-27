@@ -4,6 +4,14 @@ starts it from the Start menu — asked once, before the menu opens.
 Asked one line at a time, `press return` in the Start menu was refused with
 `transient_target_closed` the moment the user clicked the terminal to answer
 (run `20261227-130707`). One yes covers the whole search.
+
+The prompt is answered while the terminal is in front, so `_ask_terminal`
+records the terminal as the target and the app answered in. After a no, or a
+search that started nothing, that record is dropped (`no_target` on the next
+keyboard line), never left as target == answered_in; after a yes the started
+app's window is waited for and recorded as the next keyboard line's target,
+so a slow cold start does not leave the terminal or the search as the target.
+No real input or window: fake front app, fake executor, no plain sleep.
 """
 
 import asyncio
@@ -12,10 +20,11 @@ from types import SimpleNamespace
 import pytest
 
 from freefall.brain import loop as loop_mod
-from freefall.brain.loop import Brain
+from freefall.brain.loop import TARGET_NOT_IN_FRONT, Brain
 from freefall.commands import Command, parse_line
 
 FRAME = SimpleNamespace(width=1920, height=1080)
+TERMINAL, SEARCH, APP = 999, 4242, 4020
 
 
 class Stub:
@@ -24,32 +33,99 @@ class Stub:
     def __init__(self, answer=True, app_client=False):
         self.gate = SimpleNamespace(confirm=self._confirm)
         self.cfg = SimpleNamespace(app_client=app_client)
-        self.front_app = object()
+        self.front_app = self
         self.killswitch = SimpleNamespace(stopped=False)
         self.interrupted = SimpleNamespace(is_set=lambda: False)
         self.ring = SimpleNamespace(newest=lambda: None)
         self.executor = SimpleNamespace(execute=self._execute)
         self._refocus_due = False
+        self._refocus_target = None
+        self._target_kind = None
+        self._target_pending = False
+        self._bound = None
+        self._off_task = False
+        self._unbound_win = None
+        self._answered_in = None
         self.answer = answer
-        self._answered_in = 999  # the terminal the user answered in
-        self._refocus_target = 999
-        self.started_pid = 4020  # the app the search brought forward
+        self.started_pid = APP  # the app the search brings forward
+        self.search_shows = True
+        self.start_delay = 0  # _read_front polls before the app is in front
+        self.window_pids = {TERMINAL}  # app windows before the Return
+        self.front = TERMINAL
+        self.kind = None
+        self.pending = None
+        self.polls = 0
         self.ran = []
         self.logs = []
         self.printed = []
-        self.retargeted = []
         self.asks = []
+        self.into = None
+        self._refused_stops = []
+
+    # front app
+    def front_pid(self):
+        if self.pending is not None:
+            self.polls += 1
+            if self.polls > self.start_delay:
+                self.front, self.kind, self.pending = self.pending, None, None
+        return self.front
+
+    def transient_front(self):
+        return self.kind
+
+    def app_window_pids(self):
+        return set(self.window_pids)
+
+    def _read_front(self):
+        return self.front_pid(), self.kind
+
+    def _front_kind(self):
+        return self.kind
+
+    async def _wait_search_front(self):
+        return await Brain._wait_search_front(self)
+
+    async def _wait_started_app(self, cmd, app, known_pids=None):
+        return await Brain._wait_started_app(self, cmd, app, known_pids)
+
+    async def _app_window_pids(self):
+        return await Brain._app_window_pids(self)
+
+    def _drop_prompt_target(self, cmd):
+        return Brain._drop_prompt_target(self, cmd)
+
+    def _stopping(self):
+        return False
+
+    def _refuse_keys(self, cmd, result):
+        self._refused_stops.append(result)
+        return "target app is not in front; nothing was typed"
 
     async def _confirm(self, cmd, verdict):
         return self.answer
 
     async def _execute(self, cmd, frame):
         self.ran.append(cmd.as_written)
+        if cmd.as_written == "press win" and self.search_shows:
+            self.front, self.kind = SEARCH, "search"
+        elif cmd.as_written == "press return" and self.started_pid is not None:
+            if self.start_delay:
+                # The search closes, the app is still starting: the search
+                # surface stays in front until the app's window is.
+                self.pending, self.polls = self.started_pid, 0
+            else:
+                self.front, self.kind = self.started_pid, None
         return SimpleNamespace(error=None)
 
     async def _ask_terminal(self, confirm, c, v):
+        # The record the real _ask_terminal leaves: the app in front when the
+        # prompt opens and the one the user answered in are the terminal.
         self.asks.append(v.reason)
         self.into = v.into
+        self._refocus_due = True
+        self._refocus_target = self.front
+        self._target_kind = self.kind
+        self._answered_in = self.front
         return await confirm(c, v)
 
     def _log(self, name, **fields):
@@ -60,10 +136,6 @@ class Stub:
 
     def _answers_at_terminal(self):
         return True
-
-    async def _retarget(self, cmd):
-        self.retargeted.append(cmd.as_written)
-        self._refocus_target = self.started_pid or self._refocus_target
 
 
 def ok(cmd_text='open "msedge.exe"'):
@@ -84,6 +156,17 @@ def start(stub, cmd=None):
     return asyncio.run(Brain._start_from_search(stub, cmd or ok(), FRAME))
 
 
+def dropped(stub):
+    return (
+        stub._refocus_target is None
+        and stub._target_kind is None
+        and stub._target_pending is False
+        and stub._bound is None
+        and stub._off_task is False
+        and stub._unbound_win is None
+    )
+
+
 def test_one_yes_covers_press_win_type_and_return():
     stub = Stub()
     assert start(stub) is True
@@ -99,36 +182,51 @@ def test_one_yes_covers_press_win_type_and_return():
     ]
     # The next keyboard line goes to what the search started, not the terminal.
     assert stub._refocus_due is True
-    assert stub.retargeted == ['open "msedge.exe"']
+    assert stub._refocus_target == APP and stub._answered_in == TERMINAL
+    assert (
+        "refocus",
+        {"line": "open", "result": "started_from_search", "pid": APP, "via": "new_window"},
+    ) in stub.logs
 
 
-def test_no_answers_nothing():
+def test_a_slow_app_keeps_being_waited_for():
+    stub = Stub()
+    stub.start_delay = 5  # in front only after five polls
+    assert start(stub) is True
+    assert stub._refocus_target == APP
+    assert stub._refocus_due is True
+
+
+def test_no_answers_nothing_and_drops_the_prompt_target():
     stub = Stub(answer=False)
     assert start(stub) is False
     assert stub.ran == []
-    assert stub.retargeted == []
-    assert [f for n, f in stub.logs if n == "confirm_asked"] == [
-        {"line": 'open "msedge.exe"', "ok": False}
-    ]
+    assert dropped(stub)
+    assert stub._refocus_due is True  # the next keyboard line is refused, not sent
+    assert [f for n, f in stub.logs if n == "confirm_asked"] == [{"line": 'open "msedge.exe"', "ok": False}]
+    assert ("refocus", {"line": "open", "result": "start_target_dropped"}) in stub.logs
+    # With no target the next keyboard line is refused (no_target), never the terminal.
+    assert asyncio.run(Brain._refocus(stub, parse_line("press win"))) == TARGET_NOT_IN_FRONT
+    assert stub._refused_stops == ["no_target"]
 
 
 def test_no_terminal_no_prompt():
     stub = Stub()
     stub._answers_at_terminal = lambda: False
-    assert start(stub) is False
+    assert start(stub) is None
     assert stub.asks == []
     assert stub.ran == []
 
 
 def test_app_client_is_left_alone():
     stub = Stub(app_client=True)
-    assert start(stub) is False
+    assert start(stub) is None
     assert stub.asks == []
     assert stub.ran == []
 
 
 def test_a_url_is_not_an_app():
-    assert start(Stub(), ok('open "https://example.com"')) is False
+    assert start(Stub(), ok('open "https://example.com"')) is None
     assert start(Stub()) is True  # the app path still works
 
 
@@ -148,12 +246,190 @@ def test_a_failed_line_in_the_search_stops_it():
     stub.executor.execute = boom
     assert start(stub) is False
     assert stub.ran == ["press win"]
-    assert stub.retargeted == []
+    assert dropped(stub)
+
+
+def test_a_search_that_never_shows_is_not_typed_into():
+    stub = Stub()
+    stub.search_shows = False  # the Start search never came to the front
+    assert start(stub) is False
+    assert stub.ran == ["press win"]  # the name was not typed into the old window
+    assert dropped(stub)
 
 
 def test_a_search_that_started_nothing_is_not_reported_as_started():
     stub = Stub()
-    stub.started_pid = None  # the terminal is still in front afterwards
+    stub.started_pid = None  # the search stays in front afterwards
     assert start(stub) is False
     assert stub.ran == ["press win", 'type "msedge"', "press return"]
     assert "STARTED" not in " ".join(stub.printed)
+    assert dropped(stub)
+
+
+# ---------------------------------------- through the real prompt answer
+class FakeFront:
+    """A fake frontmost app: the terminal the user answered in (999), the
+    Start search (4242) and the started app (4020)."""
+
+    def __init__(self, started_pid=APP, search_shows=True, start_delay=0):
+        self.front = TERMINAL
+        self.kind = None
+        self.started_pid = started_pid
+        self.search_shows = search_shows
+        self.start_delay = start_delay
+        self.pending = None
+        self.polls = 0
+
+    def front_pid(self):
+        if self.pending is not None:
+            self.polls += 1
+            if self.polls > self.start_delay:
+                self.front, self.kind, self.pending = self.pending, None, None
+        return self.front
+
+    def transient_front(self):
+        return self.kind
+
+    def app_window_pids(self):
+        return {TERMINAL}
+
+    def activate(self, pid):
+        self.front = pid
+        return True
+
+    def open_app(self, pid):
+        return False
+
+    def bundle_id(self, pid):
+        return None
+
+    def app_name(self, pid):
+        return None
+
+    def after_line(self, text):
+        if text == "press win" and self.search_shows:
+            self.front, self.kind = SEARCH, "search"
+        elif text == "press return" and self.started_pid is not None:
+            if self.start_delay:
+                # The search closes, the app is still starting: the search
+                # surface stays in front until the app's window is.
+                self.pending, self.polls = self.started_pid, 0
+            else:
+                self.front, self.kind = self.started_pid, None
+
+
+def real_brain(
+    monkeypatch, answer=True, started_pid=APP, search_shows=True, start_delay=0, lookup=None, finder=None
+):
+    from brain_host import as_brain_host
+    from test_brain import make
+
+    as_brain_host(monkeypatch, "windows")
+    brain, _provider, _backend, _decider = make(
+        'done "x"\n', platform="windows", early_done_threshold=None, verify_done=False, max_turns=1
+    )
+    front = FakeFront(started_pid=started_pid, search_shows=search_shows, start_delay=start_delay)
+    brain.front_app = front
+    brain._answers_at_terminal = lambda: True
+    asked = []
+
+    async def confirm(cmd, verdict):
+        asked.append(verdict.reason)
+        return answer
+
+    brain.gate.confirm = confirm
+    orig = brain.executor.execute
+    ran = []
+
+    async def execute(cmd, frame):
+        ran.append(cmd.as_written)
+        res = await orig(cmd, frame)
+        front.after_line(cmd.as_written)
+        return res
+
+    brain.executor.execute = execute
+    if lookup is not None:
+        brain.executor.open_app_named = lookup
+    if finder is not None:
+        brain.executor.start_app_search = finder
+    return brain, front, asked, ran
+
+
+def test_a_real_prompt_answer_yes_leaves_the_app_as_the_next_target(monkeypatch):
+    brain, _front, asked, _ran = real_brain(monkeypatch, answer=True, start_delay=3)
+    assert asyncio.run(brain._start_from_search(ok(), brain.ring.newest())) is True
+    assert asked == ["start it from the Start menu: press win, type msedge, press return"]
+    # The terminal is the app answered in, the started app is the target.
+    assert brain._answered_in == TERMINAL
+    assert brain._refocus_target == APP and brain._refocus_target != brain._answered_in
+    # The next keyboard line is allowed: the refocus reads the started app in front.
+    assert asyncio.run(brain._refocus(parse_line("press ctrl+l"))) is None
+    assert brain._refocus_due is False
+
+
+def test_a_real_prompt_answer_no_drops_the_terminal_target(monkeypatch):
+    brain, _front, _asked, _ran = real_brain(monkeypatch, answer=False)
+    assert asyncio.run(brain._start_from_search(ok(), brain.ring.newest())) is False
+    assert brain._refocus_target is None and brain._target_kind is None
+    assert brain._target_pending is False and brain._bound is None
+    # A keyboard line after the no is refused (no_target), never sent to the terminal.
+    assert asyncio.run(brain._refocus(parse_line("press win"))) == TARGET_NOT_IN_FRONT
+
+
+def test_a_real_search_that_starts_nothing_drops_the_target(monkeypatch):
+    brain, _front, _asked, _ran = real_brain(monkeypatch, answer=True, started_pid=None)
+    assert asyncio.run(brain._start_from_search(ok(), brain.ring.newest())) is False
+    assert brain._refocus_target is None
+    assert asyncio.run(brain._refocus(parse_line("press win"))) == TARGET_NOT_IN_FRONT
+
+
+def test_the_start_search_name_comes_from_the_start_apps_lookup():
+    stub = Stub()
+    stub.executor.start_app_search = lambda query: "计算器" if query == "calc.exe" else None
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert stub.asks == ["start it from the Start menu: press win, type 计算器, press return"]
+    assert stub.ran == ["press win", 'type "计算器"', "press return"]
+
+
+def test_an_unmatched_start_name_falls_back_to_the_exe_stem():
+    stub = Stub()
+    stub.executor.start_app_search = lambda query: None
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert stub.ran == ["press win", 'type "calc"', "press return"]
+
+
+def test_a_new_window_pid_is_taken_when_the_exe_name_lookup_misses():
+    stub = Stub()
+    stub.executor.open_app_named = lambda name: None
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert stub._refocus_target == APP
+    assert (
+        "refocus",
+        {"line": "open", "result": "started_from_search", "pid": APP, "via": "new_window"},
+    ) in stub.logs
+
+
+def test_an_existing_window_is_not_taken_as_the_started_app():
+    stub = Stub()
+    stub.window_pids = {TERMINAL, APP}  # APP was already on screen before the Return
+    stub.executor.open_app_named = lambda name: None
+    assert start(stub, ok('open "calc.exe"')) is False
+    assert "STARTED" not in " ".join(stub.printed)
+    assert dropped(stub)
+
+
+def test_open_calc_uses_the_start_name_and_the_new_window_as_target(monkeypatch):
+    brain, _front, asked, ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "计算器"
+    )
+    events = []
+    brain.telemetry = SimpleNamespace(event=lambda t, **kw: events.append((t, kw)))
+    assert asyncio.run(brain._start_from_search(ok('open "calc.exe"'), brain.ring.newest())) is True
+    assert asked == ["start it from the Start menu: press win, type 计算器, press return"]
+    assert ran == ["press win", 'type "计算器"', "press return"]
+    assert brain._refocus_target == 5555 and brain._answered_in == TERMINAL
+    assert (
+        "refocus",
+        {"line": "open", "result": "started_from_search", "pid": 5555, "via": "new_window"},
+    ) in events
+    assert asyncio.run(brain._refocus(parse_line("press ctrl+a"))) is None
