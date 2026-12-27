@@ -89,13 +89,17 @@ def test_the_app_name_is_compared_as_the_prompt_writes_it(typed, key):
 def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
     for app_client in (False, True):
         prompt = system_prompt(platform="windows", app_client=app_client)
-        assert 'open "msedge.exe"' in prompt
+        assert 'open "<its exe name>"' in prompt
+        # The example must not read as "always Edge": a browser that is
+        # already open is that browser, not another one.
+        assert "chrome.exe for Chrome" in prompt
+        assert "a browser already in the taskbar is that browser" in prompt
         assert "Do not click the taskbar for it" in prompt
-        assert "press win and search for the app" in prompt
+        assert "do not press win and search yourself" in prompt
 
 
 def test_the_macos_terminal_prompt_is_unchanged():
     # The terminal runner on macOS still has no open command (public #3172).
     prompt = system_prompt(platform="macos")
     assert "cmd+space opens Spotlight" in prompt
-    assert 'open "msedge.exe"' not in prompt
+    assert 'open "<its exe name>"' not in prompt
