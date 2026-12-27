@@ -433,3 +433,24 @@ def test_open_calc_uses_the_start_name_and_the_new_window_as_target(monkeypatch)
         {"line": "open", "result": "started_from_search", "pid": 5555, "via": "new_window"},
     ) in events
     assert asyncio.run(brain._refocus(parse_line("press ctrl+a"))) is None
+
+
+def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
+    # The lookup returned None (no window of the app running, or only a hung
+    # window skipped): the open line is a soft error and the start-from-search
+    # confirmation path runs (one yes, then press win / type / press return).
+    from freefall.brain.loop import ActionTiming
+
+    brain, _front, asked, ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "Microsoft Edge"
+    )
+    brain.executor.live = True
+    brain.task = "open the browser"
+    cmd = ok('open "msedge.exe"')
+    frame = brain.ring.newest()
+    t = ActionTiming(1, 1, cmd.raw, frame.t, frame.t, frame.t, frame.t, frame.t)
+    asyncio.run(brain._dispatch(cmd, t, frame))
+    assert asked == ["start it from the Start menu: press win, type Microsoft Edge, press return"]
+    assert ran == ['open "msedge.exe"', "press win", 'type "Microsoft Edge"', "press return"]
+    assert t.extra.get("started_from_search") is True and "error" not in t.extra
+    assert brain._refocus_target == 5555 and not brain.killswitch.stopped

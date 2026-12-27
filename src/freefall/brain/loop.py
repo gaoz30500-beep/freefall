@@ -2681,6 +2681,13 @@ class Brain:
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
+        if front_app is not None and hasattr(front_app, "log_event"):
+            # Windows live: the front reader reports a hung window it skipped
+            # to the run log (act/focus.py WindowsFrontApp._named_window).
+            try:
+                front_app.log_event = self._log
+            except Exception:
+                pass
         # Issue #236. When a terminal confirmation opens, the app in front
         # (the target) is recorded; when it closes, the app the user answered
         # in. An approved click after it records the app it brought forward

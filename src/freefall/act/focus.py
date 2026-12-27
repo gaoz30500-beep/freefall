@@ -307,6 +307,8 @@ def _win32() -> SimpleNamespace:
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.restype = wintypes.BOOL
     user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetWindow.restype = wintypes.HWND
     user32.IsIconic.argtypes = [wintypes.HWND]
@@ -476,6 +478,27 @@ class WindowsFrontApp:
     pressed to unlock it. There is no bundle id to open an app by, so the
     `open_app` fallback fails closed; `bundle_id` is the executable's name."""
 
+    # A callback the brain wires to its run log (Brain.__init__): `open_named`
+    # reports a hung window it skipped as `refocus` result `window_hung`.
+    log_event: Callable[..., None] | None = None
+
+    def _note(self, type_: str, **fields) -> None:
+        callback = getattr(self, "log_event", None)
+        if callable(callback):
+            try:
+                callback(type_, **fields)
+            except Exception:
+                pass
+
+    def _window_hung(self, hwnd) -> bool:
+        """Is this window hung? `IsHungAppWindow`: its thread is not
+        answering messages, so activating it would swallow the keys of the
+        line. Unknown (the call fails): not hung."""
+        try:
+            return bool(_win32().user32.IsHungAppWindow(hwnd))
+        except Exception:
+            return False
+
     def _pid_of(self, hwnd) -> int | None:
         w = _win32()
         pid = w.wintypes.DWORD()
@@ -545,7 +568,11 @@ class WindowsFrontApp:
 
     def _named_window(self, key: str) -> tuple[int, int] | None:
         """The topmost visible unowned app window (EnumWindows goes top down)
-        of a process whose executable is `key`, or of a Store app it hosts."""
+        of a process whose executable is `key`, or of a Store app it hosts.
+        A hung window (`_window_hung`) is skipped, not activated, and logged
+        (`refocus` result `window_hung`): the app's next usable window is
+        taken instead. None when no usable window of the app is running
+        (only hung ones, or none): `open` then falls to the Start menu."""
         if not key:
             return None
         w = _win32()
@@ -559,14 +586,15 @@ class WindowsFrontApp:
             pid = self._pid_of(hwnd)
             if pid is None:
                 return True
-            if _exe_key(self.bundle_id(pid) or "") == key:
-                found.append((int(hwnd), pid))
-                return False
-            hosted = self.hosted_pid(hwnd, pid)
-            if hosted is not None and _exe_key(self.bundle_id(hosted) or "") == key:
-                found.append((int(hwnd), pid))
-                return False
-            return True
+            if _exe_key(self.bundle_id(pid) or "") != key:
+                hosted = self.hosted_pid(hwnd, pid)
+                if hosted is None or _exe_key(self.bundle_id(hosted) or "") != key:
+                    return True
+            if self._window_hung(hwnd):
+                self._note("refocus", line="open", result="window_hung")
+                return True  # skip it: try the app's next window
+            found.append((int(hwnd), pid))
+            return False
 
         w.user32.EnumWindows(w.enum_proc(visit), 0)
         return found[0] if found else None

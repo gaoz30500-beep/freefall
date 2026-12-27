@@ -122,6 +122,16 @@ def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
         assert "An app the task names by name is the one to use" in prompt
         assert "Do not click the taskbar for it" in prompt
         assert "do not press win and search yourself" in prompt
+        # When the open app does not respond: F5 once, then a new tab; a
+        # named app is never swapped for another one; an unnamed browser is
+        # swapped at most once and only after a separate confirmation.
+        assert "two consecutive actions leave the screen unchanged" in prompt
+        assert "press F5 once" in prompt
+        assert "ctrl+l" in prompt and "ctrl+t" in prompt
+        assert "When the task names the app, never switch to another app" in prompt
+        assert "Only when the task names no app" in prompt
+        assert "at most once" in prompt
+        assert "ask the user in a separate confirmation" in prompt
 
 
 def test_the_macos_terminal_prompt_is_unchanged():
