@@ -46,6 +46,9 @@ def test_open_of_an_app_with_no_window_teaches_and_types_nothing():
     assert res.opened_kind is None
     assert "no window of that app is running" in res.error
     assert "nothing was typed" in res.error
+    # Nothing ran, so nothing may have run: the brain skips the rest of the
+    # turn and goes on instead of ending the whole task after one line.
+    assert res.soft_error is True
     assert res.events == []
 
 
@@ -54,6 +57,7 @@ def test_a_link_still_needs_the_app_client(cmd):
     # A link names a resource, not an app window: opening it is the client's.
     res = run(cmd, lambda name: (66064, 4020))
     assert res.error == "open needs the Freefall app client"
+    assert res.soft_error is False
 
 
 def test_without_the_windows_lookup_open_keeps_needing_the_app_client():

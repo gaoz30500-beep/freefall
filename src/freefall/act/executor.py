@@ -47,6 +47,10 @@ class ExecResult:
     # (a remote client's ack with observed.confirm "unconfirmed"): neither ok
     # nor failed, so the planner checks the screen instead of repeating it.
     unconfirmed: bool = False
+    # True with `error`: the line had nothing to act on (no window of the app
+    # is running), so nothing ran and nothing may have run. The brain skips
+    # the rest of the turn but does not stop the run.
+    soft_error: bool = False
     opened_app: str | None = None
     # A remote client's AX read-back for the line (its ack's "observed"):
     # untrusted app text, read only by the safety gate and the brain.
@@ -113,9 +117,10 @@ class Executor:
         if win is None:
             res.error = (
                 f'open "{text}": no window of that app is running, so nothing was brought to the front '
-                "and nothing was typed. Start the app another way, or write the name as the prompt "
-                "writes it for apps (the executable's name)."
+                "and nothing was typed. Start it the way this computer starts apps (press win, type its "
+                "name, press return), then open it again."
             )
+            res.soft_error = True  # nothing ran, and the model can start the app another way
             return res
         res.posted_t = self.clock.now()
         res.opened_app = text

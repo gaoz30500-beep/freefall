@@ -8530,6 +8530,16 @@ class Brain:
                 and hint not in self.feedback
             ):
                 self.feedback.append(hint)
+            if res.soft_error:
+                # The line had nothing to act on, so nothing ran and nothing may
+                # have run: this is not a refusal. The rest of the turn was
+                # planned for it and is skipped, and the run goes on with the
+                # reason in front of the model (open on Windows when no window
+                # of that app is running yet, public #3172).
+                self._refused_turn = True
+                self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+                self._finish_timing(timing)
+                return
             if cmd.verb == "hold" and not self._may_have_sent(cmd, res.error) and cmd.args["key"] not in held:
                 # A failed hold never went down: the gate must not count it as
                 # held, or later lines are checked against a key that is up.
