@@ -37,6 +37,7 @@ class Stub:
         self.killswitch = SimpleNamespace(stopped=False)
         self.interrupted_flag = False
         self.interrupted = SimpleNamespace(is_set=lambda: self.interrupted_flag)
+        self.clock = SimpleNamespace(now=lambda: 100.0)
         self.ring = SimpleNamespace(newest=lambda: None)
         self.executor = SimpleNamespace(execute=self._execute)
         self._refocus_due = False
@@ -95,6 +96,9 @@ class Stub:
 
     async def _front_title_matches(self, words):
         return await Brain._front_title_matches(self, words)
+
+    async def _fresh_frame_after(self, t):
+        return await Brain._fresh_frame_after(self, t)
 
     async def _front_window_of(self, pid):
         return await Brain._front_window_of(self, pid)
@@ -503,6 +507,29 @@ def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
     )
     assert "press win" not in brain.confirmed[-1] and "Start it the way" not in brain.confirmed[-1]
     assert any("do not search Start yourself" in f for f in brain.feedback)
+
+
+def test_a_started_app_waits_for_a_fresh_screenshot():
+    # The frame in the ring may still be the Start-menu search screen from
+    # before the launch (runs 20261230-172347 / 174329): the next turn waits
+    # for a frame captured after the app came forward.
+    stub = Stub()
+    waits = []
+
+    class Ring:
+        def newest(self):
+            return None
+
+        async def wait_for(self, predicate, timeout):
+            waits.append(timeout)
+            frame = SimpleNamespace(t=stub.clock.now())
+            assert predicate(frame)
+            return frame
+
+    stub.ring = Ring()
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert waits == [loop_mod.SCREEN_FRAME_WAIT_S]
+    assert stub._refocus_target == APP
 
 
 def test_a_running_store_app_is_claimed_by_the_window_title():

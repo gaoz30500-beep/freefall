@@ -7821,9 +7821,26 @@ class Brain:
                     if via:
                         fields["via"] = via
                     self._log("refocus", **fields)
+                    # Wait for a frame captured after the app came forward, so
+                    # the next turn's screenshot shows the app and not the
+                    # Start-menu search screen from before the launch (runs
+                    # 20261230-172347 / 174329 acted on that stale frame).
+                    await self._fresh_frame_after(self.clock.now())
                     return True
             await asyncio.sleep(START_WAIT_POLL_S)
         return False
+
+    async def _fresh_frame_after(self, t: float) -> None:
+        """Wait (bounded) for a frame captured at or after `t`: the app the
+        approved start brought forward must be in the screenshot the next
+        turn is planned on."""
+        wait_for = getattr(self.ring, "wait_for", None)
+        if not callable(wait_for):
+            return
+        try:
+            await wait_for(lambda f: getattr(f, "t", 0.0) >= t, timeout=SCREEN_FRAME_WAIT_S)
+        except Exception:
+            pass
 
     async def _front_title_matches(self, words: str | None) -> bool:
         """The window in front has a title naming the app the Start menu
