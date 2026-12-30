@@ -35,7 +35,8 @@ class Stub:
         self.cfg = SimpleNamespace(app_client=app_client)
         self.front_app = self
         self.killswitch = SimpleNamespace(stopped=False)
-        self.interrupted = SimpleNamespace(is_set=lambda: False)
+        self.interrupted_flag = False
+        self.interrupted = SimpleNamespace(is_set=lambda: self.interrupted_flag)
         self.ring = SimpleNamespace(newest=lambda: None)
         self.executor = SimpleNamespace(execute=self._execute)
         self._refocus_due = False
@@ -46,6 +47,9 @@ class Stub:
         self._off_task = False
         self._unbound_win = None
         self._answered_in = None
+        self._surface_closed = False
+        self._last_refusal = None
+        self._target_win = None
         self.answer = answer
         self.started_pid = APP  # the app the search brings forward
         self.search_shows = True
@@ -319,14 +323,23 @@ class FakeFront:
 
 
 def real_brain(
-    monkeypatch, answer=True, started_pid=APP, search_shows=True, start_delay=0, lookup=None, finder=None
+    monkeypatch,
+    answer=True,
+    started_pid=APP,
+    search_shows=True,
+    start_delay=0,
+    lookup=None,
+    finder=None,
+    script='done "x"\n',
+    after_answer=None,
+    kill_on_answer=False,
 ):
     from brain_host import as_brain_host
     from test_brain import make
 
     as_brain_host(monkeypatch, "windows")
     brain, _provider, _backend, _decider = make(
-        'done "x"\n', platform="windows", early_done_threshold=None, verify_done=False, max_turns=1
+        script, platform="windows", early_done_threshold=None, verify_done=False, max_turns=1
     )
     front = FakeFront(started_pid=started_pid, search_shows=search_shows, start_delay=start_delay)
     brain.front_app = front
@@ -335,6 +348,10 @@ def real_brain(
 
     async def confirm(cmd, verdict):
         asked.append(verdict.reason)
+        if after_answer is not None:
+            after_answer()
+        if kill_on_answer:
+            brain.killswitch.trigger("Esc pressed twice")
         return answer
 
     brain.gate.confirm = confirm
@@ -454,3 +471,79 @@ def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
     assert ran == ['open "msedge.exe"', "press win", 'type "Microsoft Edge"', "press return"]
     assert t.extra.get("started_from_search") is True and "error" not in t.extra
     assert brain._refocus_target == 5555 and not brain.killswitch.stopped
+
+
+def test_a_takeover_during_the_start_steps_aborts_them():
+    # #3172: the start sequence no longer ignores a takeover for 12 s. The
+    # prompt's target is dropped, so the next keyboard line is refused.
+    stub = Stub()
+    stub.interrupted_flag = True
+    assert start(stub) is False
+    assert stub.ran == []  # no step was sent
+    assert dropped(stub) and "STARTED" not in " ".join(stub.printed)
+    assert ("start_search", {"line": "aborted", "error": "a takeover during the approved start"}) in stub.logs
+
+
+def test_an_esc_kill_switch_mid_steps_aborts_the_start():
+    stub = Stub()
+    orig = stub.executor.execute
+
+    async def execute(cmd, frame):
+        res = await orig(cmd, frame)
+        if cmd.as_written == "press win":
+            stub.killswitch.stopped = True  # Esc twice while the steps run
+        return res
+
+    stub.executor.execute = execute
+    assert start(stub) is False
+    assert stub.ran == ["press win"]  # the remaining steps were never sent
+    assert dropped(stub) and "STARTED" not in " ".join(stub.printed)
+
+
+def test_a_mouse_tail_after_answering_stops_the_start(monkeypatch):
+    from freefall.brain.loop import ActionTiming
+
+    holder = {}
+    brain, _front, asked, ran = real_brain(
+        monkeypatch,
+        answer=True,
+        started_pid=5555,
+        lookup=lambda name: None,
+        finder=lambda q: "Microsoft Edge",
+        after_answer=lambda: holder["brain"].interrupt("user mouse_move"),
+    )
+    holder["brain"] = brain
+    events = []
+    brain.telemetry = SimpleNamespace(event=lambda t, **kw: events.append((t, kw)))
+    brain.executor.live = True
+    brain.task = "open the browser"
+    cmd = ok('open "msedge.exe"')
+    frame = brain.ring.newest()
+    t = ActionTiming(1, 1, cmd.raw, frame.t, frame.t, frame.t, frame.t, frame.t)
+    asyncio.run(brain._dispatch(cmd, t, frame))
+
+    # #3172: only the click that answered the prompt is excused. A mouse_move
+    # after the answer is a takeover, and the start steps do not run.
+    assert ran == ['open "msedge.exe"']
+    assert brain.takeovers == 1 and brain.interrupted.is_set()
+    assert t.extra.get("started_from_search") is not True
+    results = [kw.get("result") for ty, kw in events if ty == "refocus"]
+    assert "started_from_search" not in results and "start_target_dropped" in results
+    assert not brain.killswitch.stopped
+
+
+def test_esc_twice_during_the_start_prompt_still_stops_the_run(monkeypatch):
+    brain, _front, asked, ran = real_brain(
+        monkeypatch,
+        answer=True,
+        started_pid=5555,
+        lookup=lambda name: None,
+        finder=lambda q: "Microsoft Edge",
+        script='open "msedge.exe"\n',
+        kill_on_answer=True,
+    )
+    brain.executor.live = True
+    result = asyncio.run(brain.run("open the browser"))
+    assert result.status == "stopped" and result.summary == "Esc pressed twice"
+    assert ran == ['open "msedge.exe"']  # no start step ran after Esc
+    assert brain._refocus_target is None

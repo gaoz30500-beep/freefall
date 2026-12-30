@@ -457,7 +457,7 @@ AFTER_ACK_FRAME_S = 0.5
 # come forward after Return (each poll sleeps START_WAIT_POLL_S, the tests
 # patch asyncio.sleep).
 START_SEARCH_WAIT_TRIES = 10  # x 0.2 s = 2 s
-START_APP_WAIT_TRIES = 40  # x 0.2 s = 8 s
+START_APP_WAIT_TRIES = 60  # x 0.2 s = 12 s (a Store app can take ~10 s to come forward)
 START_WAIT_POLL_S = 0.2
 # Apps a pending click is never typed into, without asking (lower case):
 # password, authorization and Touch ID sheets, Gatekeeper and other system
@@ -7645,7 +7645,16 @@ class Brain:
         steps = [("press win", 0.0), (f'type "{name}"', 1.0), ("press return", 0.0)]
         known_pids: set[int] | None = None
         for line, wait_s in steps:
-            if self.killswitch.stopped or self.interrupted.is_set():
+            if self.killswitch.stopped:
+                self._drop_prompt_target(cmd)
+                return False
+            if self.interrupted.is_set():
+                # #3172: only the click that answered the prompt is excused,
+                # never a stretch of the start (no 12 s exemption). A takeover
+                # during the approved start stops it; the prompt's target is
+                # dropped, so the next keyboard line is refused rather than
+                # sent to the window the user took back.
+                self._log("start_search", line="aborted", error="a takeover during the approved start")
                 self._drop_prompt_target(cmd)
                 return False
             f = self.ring.newest() or frame
@@ -7695,9 +7704,13 @@ class Brain:
     async def _wait_search_front(self) -> bool:
         """Wait until the Start menu or its search is the surface in front
         (transient_front "search", Windows live), so the name is typed into
-        the search and not into the window that had focus before."""
+        the search and not into the window that had focus before. A takeover
+        during the wait is not excused (#3172): False."""
         for _ in range(START_SEARCH_WAIT_TRIES):
-            if self.killswitch.stopped or self.interrupted.is_set():
+            if self.killswitch.stopped:
+                return False
+            if self.interrupted.is_set():
+                self._log("start_search", line="aborted", error="a takeover during the approved start")
                 return False
             if await asyncio.to_thread(self._front_kind) == "search":
                 return True
@@ -7723,7 +7736,12 @@ class Brain:
         lookup = getattr(self.executor, "open_app_named", None)
         answered_in = self._answered_in
         for _ in range(START_APP_WAIT_TRIES):
-            if self.killswitch.stopped or self.interrupted.is_set():
+            if self.killswitch.stopped:
+                return False
+            if self.interrupted.is_set():
+                # #3172: a takeover during the wait stops the start instead of
+                # being ignored for 12 s.
+                self._log("start_search", line="aborted", error="a takeover during the approved start")
                 return False
             pid: int | None = None
             via = ""
