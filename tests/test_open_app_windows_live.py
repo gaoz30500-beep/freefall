@@ -96,6 +96,7 @@ def test_a_start_app_is_matched_by_exe_name_or_display_name(monkeypatch):
         ("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
     )
     assert focus.match_start_app("calc.exe", apps) == "计算器"
+    assert focus.match_start_app("CalculatorApp.exe", apps) == "计算器"
     assert focus.match_start_app("chrome.exe", apps) == "Google Chrome"
     assert focus.match_start_app("MSEDGE.EXE", apps) == "Microsoft Edge"
     assert focus.match_start_app("Notepad", apps) == "Notepad"

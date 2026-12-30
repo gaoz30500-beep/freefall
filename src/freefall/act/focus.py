@@ -401,6 +401,31 @@ def _start_key(text: str) -> str:
     return "".join(ch for ch in _exe_key(text) if ch.isalnum())
 
 
+def title_matches_app(title: str, words: str, *, hosted: bool = False) -> bool:
+    """Does a window title name the app in `words` (the Start menu's display
+    name, e.g. 计算器 or Google Chrome)? A Store app runs in a shared
+    ApplicationFrameHost.exe process and its package executable
+    (CalculatorApp.exe) need not match the exe the planner wrote (calc.exe);
+    the localized window title matches the Start name. The whole title or
+    the last ` - ` / ` | ` / `: ` separated part (the app name, as in
+    `New Tab - Google Chrome` or `无标题 - 记事本`) must equal `words` after
+    `_start_key`; a frame-hosted Store app (`hosted`) may also match any
+    part. A browser page titled `计算器 - Google Chrome` is not Calculator,
+    and a Notepad window editing 计算器.txt is not either."""
+    w = _start_key(words)
+    if not w or not title:
+        return False
+    text = str(title).strip()
+    if _start_key(text) == w:
+        return True
+    parts = [p.strip() for p in re.split(r"\s+[-–—|]\s+|:\s+", text) if p.strip()]
+    if not parts:
+        return False
+    if _start_key(parts[-1]) == w:
+        return True
+    return hosted and any(_start_key(p) == w for p in parts[:-1])
+
+
 def match_start_app(query: str, apps) -> str | None:
     """The `Name` (the words the Windows Start menu finds it by) of the Start
     app that matches an `open` argument (an exe name like `calc.exe` or a
@@ -421,6 +446,15 @@ def match_start_app(query: str, apps) -> str | None:
         for name, appid in rows:
             if q in _start_key(appid):
                 return name or None
+        if q.endswith("app") and len(q) > 4:
+            # A Store app's package exe carries an "App" suffix
+            # (CalculatorApp.exe for 计算器; the AppID holds
+            # "WindowsCalculator"): try the name without it too.
+            short = q[: -len("app")]
+            if len(short) >= 3:
+                for name, appid in rows:
+                    if short in _start_key(appid):
+                        return name or None
         for name, appid in rows:
             if q in _start_key(name):
                 return name or None
@@ -555,11 +589,19 @@ class WindowsFrontApp:
         its executable name, restored if it is minimized. The name is compared
         as the prompt writes it: case, spaces and the `.exe` suffix do not
         matter, and a bare name also matches `name.exe`. A Store app is
-        matched by the executable it hosts, not by its frame host (#870).
+        matched by the executable it hosts, not by its frame host (#870);
+        when the names still do not line up (the planner wrote calc.exe, the
+        package runs CalculatorApp.exe behind the shared
+        ApplicationFrameHost.exe), the Start menu's display name (计算器) is
+        matched against the window title (`_named_window_title`).
         Returns the window it brought forward, None when no window of that app
         is running or it did not come."""
         try:
             win = self._named_window(_exe_key(name))
+            if win is None:
+                words = start_app_search(name)
+                if words:
+                    win = self._named_window_title(words)
             if win is None:
                 return None
             return win if self.activate_window(*win) else None
@@ -593,6 +635,37 @@ class WindowsFrontApp:
             if self._window_hung(hwnd):
                 self._note("refocus", line="open", result="window_hung")
                 return True  # skip it: try the app's next window
+            found.append((int(hwnd), pid))
+            return False
+
+        w.user32.EnumWindows(w.enum_proc(visit), 0)
+        return found[0] if found else None
+
+    def _named_window_title(self, words: str) -> tuple[int, int] | None:
+        """The topmost visible unowned app window whose title names the app
+        `words` (its Start-menu display name): the fallback when the exe
+        names do not line up (a Store app: calc.exe / CalculatorApp.exe /
+        ApplicationFrameHost.exe). A hung window is skipped and logged like
+        `_named_window`."""
+        if not _start_key(words):
+            return None
+        w = _win32()
+        found = []
+
+        def visit(hwnd, _):
+            if not w.user32.IsWindowVisible(hwnd) or w.user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            if not self._app_window(hwnd):
+                return True
+            pid = self._pid_of(hwnd)
+            if pid is None:
+                return True
+            hosted = self.hosted_pid(int(hwnd), pid) is not None
+            if not title_matches_app(self.window_title(int(hwnd), pid) or "", words, hosted=hosted):
+                return True
+            if self._window_hung(hwnd):
+                self._note("refocus", line="open", result="window_hung")
+                return True
             found.append((int(hwnd), pid))
             return False
 

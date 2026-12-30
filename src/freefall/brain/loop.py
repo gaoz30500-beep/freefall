@@ -29,6 +29,7 @@ from ..act.focus import (
     FrontApp,
     bring_to_front,
     bring_window_to_front,
+    title_matches_app,
     window_readers,
 )
 from ..capture.ring import shows_after
@@ -7692,7 +7693,7 @@ class Brain:
                 return False
             if wait_s:
                 await asyncio.sleep(wait_s)
-        if not await self._wait_started_app(cmd, app, known_pids):
+        if not await self._wait_started_app(cmd, app, known_pids, name):
             # Nothing came forward: the search did not start the app, so the
             # run is not told it did.
             self.print(f"  the Start menu search started nothing for {name}")
@@ -7729,7 +7730,9 @@ class Brain:
             await asyncio.sleep(START_WAIT_POLL_S)
         return False
 
-    async def _wait_started_app(self, cmd: Command, app: str, known_pids: set[int] | None = None) -> bool:
+    async def _wait_started_app(
+        self, cmd: Command, app: str, known_pids: set[int] | None = None, name: str | None = None
+    ) -> bool:
         """After the search's Return: wait for the app's window to come
         forward and record it as the target of the next keyboard line, never
         the terminal the user answered in. The window is looked up by
@@ -7739,14 +7742,20 @@ class Brain:
         app in front when it is a new pid (not in `known_pids`, the app
         windows before the Return), is not the terminal answered in and shows
         no transient surface (`_front_kind()` None); it is recorded with
-        `via="new_window"`. Without `app_window_pids` (a reader that cannot
-        list windows), a non-transient app other than the terminal in front
-        is taken as before. False when nothing came forward in
+        `via="new_window"`. A Store app shares ApplicationFrameHost.exe's pid
+        and its package exe (CalculatorApp.exe) need not match calc.exe, so
+        an app that was already open (its pid in `known_pids`) is also
+        claimed when the front window's title matches the Start-menu name
+        `name` (计算器), recorded with `via="window_title"`. Without
+        `app_window_pids` (a reader that cannot list windows), a non-transient
+        app other than the terminal in front is taken as before. False when
+        nothing came forward in
         START_APP_WAIT_TRIES polls; the caller then drops the prompt's target,
         so the next keyboard line is refused instead of sent to the terminal
         or a stray surface."""
         lookup = getattr(self.executor, "open_app_named", None)
         answered_in = self._answered_in
+        app_name = name or app
         for _ in range(START_APP_WAIT_TRIES):
             if self.killswitch.stopped:
                 return False
@@ -7767,14 +7776,18 @@ class Brain:
             if pid is None:
                 front, kind = await asyncio.to_thread(self._read_front)
                 if front is not None and front != answered_in and kind is None:
-                    if known_pids is None or front not in known_pids:
-                        pid, via = front, "new_window"
+                    new_pid = known_pids is None or front not in known_pids
+                    by_title = False if new_pid else await self._front_title_matches(app_name)
+                    if new_pid or by_title:
+                        pid, via = front, ("new_window" if new_pid else "window_title")
             if pid is not None and pid != answered_in:
                 front = await asyncio.to_thread(self.front_app.front_pid)
                 if front == pid:
                     self._refocus_target = pid
                     self._target_kind = None
                     self._target_pending = False
+                    self._target_win = await self._front_window_of(pid)
+                    self._surface_closed = False
                     self._bound = None
                     self._off_task = False
                     self._unbound_win = None
@@ -7786,6 +7799,34 @@ class Brain:
                     return True
             await asyncio.sleep(START_WAIT_POLL_S)
         return False
+
+    async def _front_title_matches(self, words: str | None) -> bool:
+        """The window in front has a title naming the app the Start menu
+        showed for it (`title_matches_app`): for a Store app already open
+        behind the shared ApplicationFrameHost.exe process whose pid was in
+        `known_pids` before the search, the title (计算器) is what proves the
+        app came forward."""
+        if not words or self.front_app is None:
+            return False
+        reader = getattr(self.front_app, "front_window", None)
+        title_reader = getattr(self.front_app, "window_title", None)
+        if not callable(reader) or not callable(title_reader):
+            return False
+        try:
+            win = await asyncio.to_thread(reader)
+            if win is None:
+                return False
+            title = await asyncio.to_thread(title_reader, *win)
+        except Exception:
+            return False
+        hosted = False
+        bundle = getattr(self.front_app, "bundle_id", None)
+        if callable(bundle):
+            try:
+                hosted = (await asyncio.to_thread(bundle, win[1]) or "") in WINDOWS_FRAME_HOSTS
+            except Exception:
+                hosted = False
+        return title_matches_app(title or "", words, hosted=hosted)
 
     def _drop_prompt_target(self, cmd: Command) -> None:
         """The prompt asked to start the app and nothing was started (the

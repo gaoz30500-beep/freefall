@@ -55,6 +55,7 @@ class Stub:
         self.search_shows = True
         self.start_delay = 0  # _read_front polls before the app is in front
         self.window_pids = {TERMINAL}  # app windows before the Return
+        self.title = None  # the front window's title (for the Start-name match)
         self.front = TERMINAL
         self.kind = None
         self.pending = None
@@ -89,8 +90,17 @@ class Stub:
     async def _wait_search_front(self):
         return await Brain._wait_search_front(self)
 
-    async def _wait_started_app(self, cmd, app, known_pids=None):
-        return await Brain._wait_started_app(self, cmd, app, known_pids)
+    async def _wait_started_app(self, cmd, app, known_pids=None, name=None):
+        return await Brain._wait_started_app(self, cmd, app, known_pids, name)
+
+    async def _front_title_matches(self, words):
+        return await Brain._front_title_matches(self, words)
+
+    async def _front_window_of(self, pid):
+        return await Brain._front_window_of(self, pid)
+
+    def _windows_on(self):
+        return Brain._windows_on(self)
 
     async def _app_window_pids(self):
         return await Brain._app_window_pids(self)
@@ -104,6 +114,12 @@ class Stub:
     def _refuse_keys(self, cmd, result):
         self._refused_stops.append(result)
         return "target app is not in front; nothing was typed"
+
+    def front_window(self):
+        return (100, self.front)
+
+    def window_title(self, win, pid):
+        return self.title if pid == self.front else None
 
     async def _confirm(self, cmd, verdict):
         return self.answer
@@ -283,6 +299,8 @@ class FakeFront:
         self.start_delay = start_delay
         self.pending = None
         self.polls = 0
+        self.window_pids = {TERMINAL}
+        self.titles = {}
 
     def front_pid(self):
         if self.pending is not None:
@@ -295,7 +313,13 @@ class FakeFront:
         return self.kind
 
     def app_window_pids(self):
-        return {TERMINAL}
+        return set(self.window_pids)
+
+    def front_window(self):
+        return (100, self.front_pid())
+
+    def window_title(self, win, pid):
+        return self.titles.get(pid) if win == 100 else None
 
     def activate(self, pid):
         self.front = pid
@@ -479,6 +503,71 @@ def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
     )
     assert "press win" not in brain.confirmed[-1] and "Start it the way" not in brain.confirmed[-1]
     assert any("do not search Start yourself" in f for f in brain.feedback)
+
+
+def test_a_running_store_app_is_claimed_by_the_window_title():
+    # Calculator is already open behind ApplicationFrameHost.exe: its pid is
+    # in the pre-Return pool and calc.exe names neither the host nor
+    # CalculatorApp.exe. The Start-menu display name (计算器) matches the
+    # front window title, so it is claimed instead of waiting for a new pid.
+    stub = Stub()
+    host = 4021
+    stub.started_pid = host
+    stub.window_pids = {TERMINAL, host}
+    stub.executor.start_app_search = lambda q: "计算器"
+    stub.title = "计算器"
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert stub.ran == ["press win", 'type "计算器"', "press return"]
+    assert stub._refocus_target == host
+    assert (
+        "refocus",
+        {"line": "open", "result": "started_from_search", "pid": host, "via": "window_title"},
+    ) in stub.logs
+
+
+def test_a_started_app_records_its_exact_window(monkeypatch):
+    # With window readers the target needs its exact window handle, not only
+    # its pid (the Store app and the frame host share the pid; #870).
+    import freefall.brain.loop as loop_mod
+
+    stub = Stub()
+    host = 4022
+    stub.started_pid = host
+    stub.window_pids = {TERMINAL, host}
+    stub.executor.start_app_search = lambda q: "计算器"
+    stub.title = "计算器"
+    monkeypatch.setattr(loop_mod, "window_readers", lambda app: True)
+    assert start(stub, ok('open "calc.exe"')) is True
+    assert stub._target_win == (100, host)
+    assert stub._surface_closed is False
+
+
+def test_an_already_open_store_app_is_claimed_by_the_front_window_title(monkeypatch):
+    from freefall.brain.loop import ActionTiming
+
+    host = 4500
+    brain, front, asked, ran = real_brain(
+        monkeypatch, answer=True, started_pid=host, lookup=lambda name: None, finder=lambda q: "计算器"
+    )
+    front.window_pids = {TERMINAL, host}
+    front.titles = {host: "计算器"}
+    events = []
+    brain.telemetry = SimpleNamespace(event=lambda t, **kw: events.append((t, kw)))
+    brain.executor.live = True
+    brain.task = "open calculator"
+    cmd = ok('open "calc.exe"')
+    frame = brain.ring.newest()
+    t = ActionTiming(1, 1, cmd.raw, frame.t, frame.t, frame.t, frame.t, frame.t)
+    asyncio.run(brain._dispatch(cmd, t, frame))
+
+    assert asked == ["start it from the Start menu: press win, type 计算器, press return"]
+    assert ran == ['open "calc.exe"', "press win", 'type "计算器"', "press return"]
+    assert brain._refocus_target == host
+    assert t.extra.get("started_from_search") is True and "error" not in t.extra
+    assert (
+        "refocus",
+        {"line": "open", "result": "started_from_search", "pid": host, "via": "window_title"},
+    ) in events
 
 
 def test_a_takeover_during_the_start_steps_aborts_them():
