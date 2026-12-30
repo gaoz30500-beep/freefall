@@ -10,7 +10,7 @@ nothing real is clicked.
 
 import asyncio
 
-from freefall.brain.loop import SAME_LINE_LIMIT
+from freefall.brain.loop import SAME_LINE_HARD_LIMIT, SAME_LINE_LIMIT
 from freefall.decide.fake import FakeDecider
 from freefall.types import Frame
 from test_brain import DISPLAY, _clicks, _live, make
@@ -120,3 +120,21 @@ def test_a_scroll_that_moves_nothing_is_capped_too():
     _each_action_takes(brain, 0.15)
     result = asyncio.run(brain.run("scroll to the end"))
     assert sum(e.kind == "scroll" for e in backend.posted) == SAME_LINE_LIMIT, result
+
+
+def test_a_screen_changing_click_repeated_74_times_stops_at_the_hard_limit():
+    """Run 20261230-170955: a reply wrote click 295 518 74 times in a row at
+    a Calculator keypad, each click changing the screen; the quiet-screen
+    rule never fired and 44 clicks ran before Esc. The hard limit stops the
+    rest of the reply even while the screen keeps changing."""
+    reply = "click 746 519\n" * 74 + "press return\n"
+    brain, provider, backend, _ = _live([reply, "click 100 200\n"], max_turns=2)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("type 100+300 in Calculator"))
+    assert _clicks(backend) == SAME_LINE_HARD_LIMIT + 1, result  # + the next turn's click
+    assert _key_downs(backend) == 0  # the Return planned after the burst did not run
+    assert sum(1 for t in result.timings if t.extra.get("repeat_skipped")) == 1
+    told = provider.calls[1]["messages"][1].content
+    assert "wrote click 746 519 again and again" in told
+    assert f"ran {SAME_LINE_HARD_LIMIT} times in a row in one reply" in told
+    assert "the next copy and the rest of that reply were skipped" in told

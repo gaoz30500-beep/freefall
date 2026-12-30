@@ -515,6 +515,12 @@ OPEN_AGAIN_S = 30.0
 # Background mode), so a burst of Backspace there is never cut short.
 SAME_LINE_LIMIT = 8
 SAME_LINE_QUIET_S = 1.0
+# A reply that writes the same pointer action more times than this in a row
+# is a stuck model even when the screen keeps changing (a calculator keypad
+# click changes the display every time; run 20261230-170955 wrote click 295
+# 518 74 times in one reply). The next copy and the rest of the reply are
+# skipped, as for SAME_LINE_LIMIT, but without waiting for a quiet screen.
+SAME_LINE_HARD_LIMIT = 20
 # A key line the client held back because an earlier line of the same turn
 # moved focus to a new window or field (Brain._focus_mover_feedback).
 # A line judged on an on-demand focus read whose element the line's table
@@ -3074,6 +3080,10 @@ class Brain:
         self._same_changes: int | None = None
         self._same_since = 0.0
         self._same_skipped: list[str] = []
+        self._same_skipped_hard: list[str] = []
+        self._same_run_line: str | None = None
+        self._same_run_count = 0
+        self._same_hard = False
         self._repeat_tail: str | None = None  # the entry (_action_entry) the turn repeat guard skipped last, this turn
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
         self._turn_typed = False  # this turn has a type line among its actions (type, write, type #N)
@@ -8154,13 +8164,22 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            self._same_skipped.append(cmd.as_written)
-            self._note_element(
-                cmd,
-                f"skipped: it already ran {SAME_LINE_LIMIT} times in a row in this reply "
-                "and the screen did not change; the rest of the reply was skipped",
-            )
-            self.print(f"  SKIPPED {cmd.raw}: the same line again, no change on screen")
+            if self._same_hard:
+                self._same_skipped_hard.append(cmd.as_written)
+                self._note_element(
+                    cmd,
+                    f"skipped: it already ran {SAME_LINE_HARD_LIMIT} times in a row in this reply; "
+                    "the rest of the reply was skipped",
+                )
+                self.print(f"  SKIPPED {cmd.raw}: the same line again and again")
+            else:
+                self._same_skipped.append(cmd.as_written)
+                self._note_element(
+                    cmd,
+                    f"skipped: it already ran {SAME_LINE_LIMIT} times in a row in this reply "
+                    "and the screen did not change; the rest of the reply was skipped",
+                )
+                self.print(f"  SKIPPED {cmd.raw}: the same line again, no change on screen")
             self._log("same_line_skipped", line=cmd.raw, turn=self._turn_no)
             self._finish_timing(timing)
             if first:
@@ -10214,9 +10233,12 @@ class Brain:
         run SAME_LINE_LIMIT times in a row while the screen showed no change
         for SAME_LINE_QUIET_S. A different action line starts a new count; a
         changed frame resets it, so a click that keeps changing the screen (a
-        stepper's "+", a game move) runs every time. Dry run and Guide act on
-        nothing, and routine steps and instant commands (no model turn) are
-        not a model repeating itself, so they never skip here."""
+        stepper's "+", a game move) runs up to SAME_LINE_HARD_LIMIT copies in
+        a row; after that the same line in one reply is stuck even though the
+        screen changes (a calculator keypad click changes the display every
+        time; run 20261230-170955 clicked the same key 74 times). Dry run and
+        Guide act on nothing, and routine steps and instant commands (no model
+        turn) are not a model repeating itself, so they never skip here."""
         if self.cfg.dry_run or self.cfg.guide or self._turn_no < 1:
             return False
         changes = getattr(self.ring, "changes", None)
@@ -10224,9 +10246,16 @@ class Brain:
         if cmd.as_written != self._same_line or changes != self._same_changes:
             self._same_line, self._same_changes, self._same_since = cmd.as_written, changes, now
             self._same_count = 0
+        if cmd.as_written != self._same_run_line:
+            self._same_run_line, self._same_run_count = cmd.as_written, 0
         if self._same_count >= SAME_LINE_LIMIT and now - self._same_since >= SAME_LINE_QUIET_S:
+            self._same_hard = False
+            return True
+        if self._same_run_count >= SAME_LINE_HARD_LIMIT:
+            self._same_hard = True
             return True
         self._same_count += 1
+        self._same_run_count += 1
         return False
 
     def _repeats_typing(self) -> bool:
@@ -12786,7 +12815,15 @@ class Brain:
                     "with no change on screen, so the next copy and the rest of that reply were skipped. Look "
                     "at the screen and do something different, or say what is blocking you."
                 )
+            for line in self._same_skipped_hard:
+                self.feedback.append(
+                    f"Your last reply wrote {line} again and again. It ran {SAME_LINE_HARD_LIMIT} times in a row "
+                    "in one reply, so the next copy and the rest of that reply were skipped. Look at the "
+                    "screen and do something different, or say what is blocking you."
+                )
             self._same_line, self._same_count, self._same_changes, self._same_skipped = None, 0, None, []
+            self._same_skipped_hard = []
+            self._same_run_line, self._same_run_count, self._same_hard = None, 0, False
             self._repeat_tail = None
             self._turn_typed = self._turn_submits = self._turn_entered = self._turn_launches = False
             self._turn_typed_texts = []
