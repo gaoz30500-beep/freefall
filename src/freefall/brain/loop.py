@@ -7109,7 +7109,7 @@ class Brain:
         self.print(f"  REFUSED {cmd.verb} line: {why}")
         return why
 
-    async def _retarget(self, cmd: Command) -> None:
+    async def _retarget(self, cmd: Command, clicked: Window | None = None) -> None:
         """Issue #236: an approved line that may bring another app forward (a
         click, `open`) ran after a prompt and before any keyboard line. Wait
         briefly for the front app to change from the one the user answered
@@ -7117,7 +7117,11 @@ class Brain:
         goes back to the terminal is sent to that app, not to the app
         recorded at the prompt. Still the terminal when the wait ends: the
         target is pending (the app the click brings may come later; see
-        `_refocus`). Not readable: no target (the keyboard line is refused). The app the
+        `_refocus`), unless the click landed on the answered-in terminal
+        window itself: clicking the terminal cannot bring a new app, so the
+        target recorded before it is kept (`terminal_click`), and the next
+        keyboard line brings that app back. Not readable: no target (the
+        keyboard line is refused). The app the
         user answered in unknown: nothing to compare with, so no retarget
         (the keyboard line is refused in `_refocus`)."""
         if not self._refocus_due or self.front_app is None or sends_keys(cmd) or not moves_focus(cmd):
@@ -7138,6 +7142,17 @@ class Brain:
             self._surface_closed = False  # a click chose the next target
             self._log("refocus", line=cmd.verb, result="retarget" if front is not None else "no_target")
         else:
+            if clicked is not None and clicked[1] == self._answered_in:
+                # The click landed on the terminal window that answered the
+                # prompt (run 20261230-172347: a click on the visible
+                # terminal left the target pending and the following type was
+                # refused as pending_terminal_in_front, stopping the run).
+                # Clicking the terminal cannot open or bring another app, so
+                # keep the target from before it and clear any pending click;
+                # the next keyboard line brings that target back.
+                self._target_pending = False
+                self._log("refocus", line=cmd.verb, result="terminal_click")
+                return
             # A second click that leaves the terminal in front re-arms pending
             # from this click (log only).
             result = "pending_rearmed" if self._target_pending else "pending"
@@ -8671,7 +8686,7 @@ class Brain:
             await self._after_moving_line(cmd, moving)
         if res.error is None:
             self._posted_pointer = pointer_after(cmd, self._posted_pointer)
-            await self._retarget(cmd)
+            await self._retarget(cmd, clicked)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:

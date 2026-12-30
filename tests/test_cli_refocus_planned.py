@@ -1478,3 +1478,51 @@ def test_store_apps_through_the_real_reader(monkeypatch, desktop, clicked, in_fr
         assert " into systemsettings.exe, Settings  (" in shown[0]
         assert user32.set_foreground == [0x80] and sent[-1] == 0x80
         assert "error" not in t.extra and not ks.stopped
+
+
+def test_a_click_on_the_terminal_keeps_the_target_instead_of_pending():
+    # Run 20261230-172347: after open "calc.exe" started the app, the model
+    # clicked a point covered by the terminal. The click landed on the
+    # terminal (answered_in); it cannot bring a new app forward, so the target
+    # stays and the next keyboard line brings it back instead of pending.
+    screen = FakeScreen(front=B, at=T)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    brain._refocus_due = True
+    brain._answered_in = TERMINAL
+    brain._refocus_target = BROWSER
+    brain._target_win = (B, BROWSER)
+    events = []
+    brain.telemetry = type("T", (), {"event": lambda self, t, **kw: events.append(kw)})()
+
+    dispatch(brain, "click 10 10")
+    assert screen.front_win == T  # the click landed on the terminal
+    assert not brain._target_pending and brain._refocus_target == BROWSER
+    assert [e["result"] for e in events if "result" in e][-1] == "terminal_click"
+
+    brain.gate.decider = FakeDecider({"risk": 0})
+    t = dispatch(brain, 'type "100+300"')
+    assert "error" not in t.extra and not ks.stopped
+    assert screen.activated == [B] and sent[-1] == B  # the target came back
+
+
+def test_a_click_on_the_terminal_clears_an_earlier_pending_click():
+    # The next turn clicked the terminal again while the target was pending:
+    # still no new app can come from that click, so the target stays usable.
+    screen = FakeScreen(front=T, at=T)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    brain._refocus_due = True
+    brain._answered_in = TERMINAL
+    brain._refocus_target = BROWSER
+    brain._target_win = (B, BROWSER)
+    brain._target_pending = True
+    events = []
+    brain.telemetry = type("T", (), {"event": lambda self, t, **kw: events.append(kw)})()
+
+    dispatch(brain, "click 10 10")
+    assert not brain._target_pending and brain._refocus_target == BROWSER
+    assert [e["result"] for e in events if "result" in e][-1] == "terminal_click"
+
+    brain.gate.decider = FakeDecider({"risk": 0})
+    t = dispatch(brain, 'type "100+300"')
+    assert "error" not in t.extra and not ks.stopped
+    assert screen.activated == [B] and sent[-1] == B
