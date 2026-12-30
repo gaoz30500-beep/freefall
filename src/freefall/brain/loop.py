@@ -4850,6 +4850,18 @@ class Brain:
         if what := element_text(cmd):
             self._confirmed_named[len(self.confirmed) - 1] = f"{element_report(cmd, what, status)} ({status})"
 
+    def _renote_element(self, cmd: Command, status: str) -> None:
+        """Replace this line's last `confirmed` entry (and its planner copy)
+        with a new status, e.g. when a soft error turned into a start from
+        the Start menu after the error note was already recorded."""
+        if not self.confirmed:
+            return
+        index = len(self.confirmed) - 1
+        self.confirmed[index] = f"{cmd.as_written} ({status})"
+        self._confirmed_named.pop(index, None)
+        if what := element_text(cmd):
+            self._confirmed_named[index] = f"{element_report(cmd, what, status)} ({status})"
+
     def _note_row_click(self, cmd: Command, res: ExecResult) -> None:
         """After a click on a page's text row (the client's ack says
         `text_click: web`), have the next turn wait for the row to look
@@ -8754,12 +8766,20 @@ class Brain:
                 outcome = cmd.verb == "open" and await self._start_from_search(cmd, frame)
                 if outcome is True:
                     # One yes started it: the model does not need to search the
-                    # Start menu itself (and must not ask again).
+                    # Start menu itself (and must not ask again). The error
+                    # note already in `confirmed` tells it to start the app
+                    # itself ("press win, type its name, press return"):
+                    # replace it with what actually happened, or the next turn
+                    # repeats the search (run 20261227-172220).
                     timing.extra.pop("error", None)
                     timing.extra["started_from_search"] = True
+                    self._renote_element(
+                        cmd, "started from the Start menu; opening now, do not search Start yourself"
+                    )
                     self.feedback.append(
                         f'{cmd.as_written} found no window of that app; it was started from '
-                        f"the Start menu with the user's yes. The next screenshot shows it."
+                        f"the Start menu with the user's yes. The next screenshot shows it; "
+                        f"do not search Start yourself."
                     )
                 elif outcome is False:
                     # The prompt was answered and nothing was started: the

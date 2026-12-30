@@ -471,6 +471,14 @@ def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
     assert ran == ['open "msedge.exe"', "press win", 'type "Microsoft Edge"', "press return"]
     assert t.extra.get("started_from_search") is True and "error" not in t.extra
     assert brain._refocus_target == 5555 and not brain.killswitch.stopped
+    # The error note already in `confirmed` told the model to start the app
+    # itself ("press win, type its name, press return"): after the start it is
+    # replaced, so the next turn does not search Start again (172220).
+    assert brain.confirmed[-1] == (
+        'open "msedge.exe" (started from the Start menu; opening now, do not search Start yourself)'
+    )
+    assert "press win" not in brain.confirmed[-1] and "Start it the way" not in brain.confirmed[-1]
+    assert any("do not search Start yourself" in f for f in brain.feedback)
 
 
 def test_a_takeover_during_the_start_steps_aborts_them():
