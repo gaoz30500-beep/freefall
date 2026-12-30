@@ -133,6 +133,7 @@ def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
         assert "Only when the task names no app" in prompt
         assert "at most once" in prompt
         assert "ask the user in a separate confirmation" in prompt
+        assert 'type the expression directly (type "100+300")' in prompt
 
 
 def test_the_macos_terminal_prompt_is_unchanged():
