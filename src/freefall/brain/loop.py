@@ -457,7 +457,7 @@ AFTER_ACK_FRAME_S = 0.5
 # to be in front before typing the name, and for the started app's window to
 # come forward after Return (each poll sleeps START_WAIT_POLL_S, the tests
 # patch asyncio.sleep).
-START_SEARCH_WAIT_TRIES = 10  # x 0.2 s = 2 s
+START_SEARCH_WAIT_TRIES = 25  # x 0.2 s = 5 s (a cold Start search can take a second or two)
 START_APP_WAIT_TRIES = 60  # x 0.2 s = 12 s (a Store app can take ~10 s to come forward)
 START_WAIT_POLL_S = 0.2
 # Apps a pending click is never typed into, without asking (lower case):
@@ -2971,6 +2971,11 @@ class Brain:
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
+        # This turn's skipped line had nothing to act on (res.soft_error, an
+        # `open` of an app with no window): the rest of the turn is skipped
+        # like after a refusal, but nothing was refused, so the run must not
+        # end as stuck on a streak of these (REFUSED_TURNS_LIMIT).
+        self._soft_turn = False
         # Public #3172: a line that moved the screen under the lines planned
         # after it ran this turn, so they are skipped: {"kind": a
         # SCREEN_MOVED_WHY key, "line": that line, "told": the planner was told}.
@@ -8883,6 +8888,7 @@ class Brain:
                 # reason in front of the model (open on Windows when no window
                 # of that app is running yet, public #3172).
                 self._refused_turn = True
+                self._soft_turn = True  # nothing ran, and nothing may have: not a refused line
                 outcome = cmd.verb == "open" and await self._start_from_search(cmd, frame)
                 if outcome is True:
                     # One yes started it: the model does not need to search the
@@ -11454,7 +11460,11 @@ class Brain:
             # A refused line is never recorded as an action, so a planner that
             # keeps writing one (`press win+r` in Background mode) used to burn
             # every turn and end as max_turns with nothing sent (public #1226).
-            if self._refused_turn and not self.cfg.guide:
+            # A soft error (`open` of an app with no window) skips the rest of
+            # its turn the same way, but nothing was refused: a user who
+            # declines the start three times, or an app that is slow to start,
+            # must not end the run as stuck.
+            if self._refused_turn and not self.cfg.guide and not self._soft_turn:
                 self._refused_streak += 1
                 if self._refused_streak >= REFUSED_TURNS_LIMIT:
                     result.status = "stuck"
@@ -12889,6 +12899,7 @@ class Brain:
             self._turn_unrun = False
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
+            self._soft_turn = False
             self._screen_moved = None
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False

@@ -361,13 +361,14 @@ def real_brain(
     script='done "x"\n',
     after_answer=None,
     kill_on_answer=False,
+    max_turns=1,
 ):
     from brain_host import as_brain_host
     from test_brain import make
 
     as_brain_host(monkeypatch, "windows")
     brain, _provider, _backend, _decider = make(
-        script, platform="windows", early_done_threshold=None, verify_done=False, max_turns=1
+        script, platform="windows", early_done_threshold=None, verify_done=False, max_turns=max_turns
     )
     front = FakeFront(started_pid=started_pid, search_shows=search_shows, start_delay=start_delay)
     brain.front_app = front
@@ -529,6 +530,48 @@ def test_an_open_of_a_folder_or_a_file_never_reaches_the_start_search(monkeypatc
     assert "is a folder or a file, not an app" in (t.extra.get("error") or "")
     assert t.extra.get("started_from_search") is None
     assert '"Downloads" is a folder or a file, not an app' in brain.feedback[-1]
+
+
+def test_a_soft_error_turn_is_not_counted_as_a_refused_turn(monkeypatch):
+    """`open` of an app with no window skips the rest of its turn like a
+    refused line, but nothing was refused. Counting these turns as refusals
+    stopped the run after three turns of "no window of that app" with
+    "nothing ran" — the answer this branch exists to avoid."""
+    from freefall.brain.loop import REFUSED_TURNS_LIMIT, RunResult
+
+    brain, _front, _asked, _ran = real_brain(monkeypatch)
+    brain._turn_actions = []
+    brain._refused_turn = True
+    brain._soft_turn = True
+    brain._refused_streak = REFUSED_TURNS_LIMIT - 1
+    result = RunResult("max_turns")
+    assert brain._repeat_check(None, result) is False
+    assert brain._refused_streak == REFUSED_TURNS_LIMIT - 1
+    assert result.status == "max_turns"
+    # A real refusal still counts, and still ends the run at the limit.
+    brain._soft_turn = False
+    assert brain._repeat_check(None, result) is True
+    assert result.status == "stuck"
+
+
+def test_declining_the_start_twice_ends_as_stuck_not_as_nothing_ran(monkeypatch):
+    """Two declined starts in a row are the same actions: the repeat guard
+    ends the run as stuck (upstream #936), not as "every line was refused"."""
+    brain, _front, asked, ran = real_brain(
+        monkeypatch,
+        answer=False,
+        started_pid=5555,
+        lookup=lambda name: None,
+        finder=lambda q: "Ghost",
+        script=['open "ghost.exe"\n'] * 4,
+        max_turns=4,
+    )
+    brain.executor.live = True
+    result = asyncio.run(brain.run("open Ghost"))
+    assert asked and ran  # it asked and was declined, and ran nothing more
+    assert result.status == "stuck", result
+    assert "nothing ran" not in (result.error or "")
+    assert "same actions" in (result.error or "")
 
 
 def test_a_started_app_waits_for_a_fresh_screenshot():
