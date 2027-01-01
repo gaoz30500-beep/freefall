@@ -70,3 +70,33 @@ def test_off_windows_there_is_no_table(cache, monkeypatch):
     focus.start_apps.cache_clear()
     assert focus.start_apps() == ()
     assert calls == []
+
+
+def test_two_loads_at_once_launch_powershell_once(cache, monkeypatch):
+    """The runner loads the table in the background while the first turn may
+    need a name: functools.cache does not merge concurrent first calls, so
+    without the lock both would launch PowerShell and both write the file."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path, calls = cache
+    slow = focus.subprocess.run
+
+    def run(argv, **kwargs):
+        time.sleep(0.3)  # a cold Get-StartApps
+        return slow(argv, **kwargs)
+
+    monkeypatch.setattr(focus.subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        both = list(pool.map(lambda _: focus.start_apps(), range(2)))
+    assert both[0] == both[1] and both[0]
+    assert len(calls) == 1
+    assert not path.with_name(path.name + ".tmp").exists()  # moved into place
+
+
+def test_a_stamp_in_the_future_is_not_trusted(cache):
+    path, calls = cache
+    path.write_text(
+        json.dumps({"t": time.time() + 3600, "rows": [["旧", "Old.App"]]}), encoding="utf-8"
+    )
+    assert focus.start_apps()[0][0] == "计算器"
+    assert len(calls) == 1  # a clock that went back cannot pin the file forever

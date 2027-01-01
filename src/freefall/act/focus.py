@@ -32,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -514,12 +515,21 @@ def _is_app_row(name: str, appid: str) -> bool:
     return _DOC_APPID.search(appid.strip()) is None
 
 
-START_APPS_CACHE_S = 3 * 24 * 3600  # a week of installs is not worth a 5 s stall every run
+# How long the table on disk is trusted. An app installed after it was written
+# is still started: the exe name goes into the Start search, which indexes it
+# itself, so the cost of a stale table is one fallback, not a miss. Kept short
+# anyway: three days of installs is not worth a 5 s stall inside a turn.
+START_APPS_CACHE_S = 3 * 24 * 3600
+# One load at a time: functools.cache does not merge concurrent first calls, so
+# the runner's background load (cli.py) and the first turn that needs a name
+# would each launch a PowerShell and both write the file. The second caller
+# waits here and then reads what the first wrote.
+_START_APPS_LOAD = threading.Lock()
 
 
 def start_apps_cache_path() -> Path:
     """Where the Start-apps table is kept between runs: under LOCALAPPDATA
-    (the run may be launched from anywhere), `_APPDATA` on a system without
+    (the run may be launched from anywhere), APPDATA on a system without
     it."""
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     root = Path(base) if base else Path.home()
@@ -528,10 +538,14 @@ def start_apps_cache_path() -> Path:
 
 def _read_start_apps_cache(path: Path, now: float) -> tuple[tuple[str, str], ...]:
     """The table written by an earlier run, when it is younger than
-    START_APPS_CACHE_S and readable; () otherwise."""
+    START_APPS_CACHE_S and readable; () otherwise. A stamp in the future (a
+    clock that went back) is not trusted, or the file would never expire."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or now - float(data.get("t", 0)) > START_APPS_CACHE_S:
+        if not isinstance(data, dict):
+            return ()
+        age = now - float(data.get("t", 0))
+        if age > START_APPS_CACHE_S or age < -60:
             return ()
         rows = data.get("rows")
         if not isinstance(rows, list):
@@ -545,16 +559,22 @@ def _read_start_apps_cache(path: Path, now: float) -> tuple[tuple[str, str], ...
 
 
 def _write_start_apps_cache(path: Path, rows: tuple[tuple[str, str], ...], now: float) -> None:
-    """Keep the table for the next run. A failure is not an error: the next
-    run reads Get-StartApps again."""
+    """Keep the table for the next run, written to a temporary file and moved
+    into place: a reader never sees half a file (it would launch PowerShell
+    again). A failure is not an error: the next run reads Get-StartApps."""
+    tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        tmp.write_text(
             json.dumps({"t": now, "rows": [list(row) for row in rows]}, ensure_ascii=False),
             encoding="utf-8",
         )
+        os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 @functools.cache
@@ -575,34 +595,40 @@ def start_apps() -> tuple[tuple[str, str], ...]:
     cached = _read_start_apps_cache(path, time.time())
     if cached:
         return cached
-    try:
-        script = (
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-            "$a = @(Get-StartApps | ForEach-Object { @{ Name = $_.Name; AppID = $_.AppID } }); "
-            "ConvertTo-Json -InputObject $a -Compress"
-        )
-        done = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            timeout=8,
-            check=False,
-        )
-        if done.returncode != 0:
+    with _START_APPS_LOAD:
+        # Another caller (the runner's background load) may have written the
+        # file while this one waited: read it instead of a second PowerShell.
+        cached = _read_start_apps_cache(path, time.time())
+        if cached:
+            return cached
+        try:
+            script = (
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                "$a = @(Get-StartApps | ForEach-Object { @{ Name = $_.Name; AppID = $_.AppID } }); "
+                "ConvertTo-Json -InputObject $a -Compress"
+            )
+            done = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            if done.returncode != 0:
+                return ()
+            text = done.stdout.decode("utf-8", "replace").strip()
+            data = json.loads(text) if text else []
+            if isinstance(data, dict):
+                data = [data]
+            rows = tuple(
+                (str(row.get("Name") or ""), str(row.get("AppID") or ""))
+                for row in data
+                if isinstance(row, dict)
+            )
+            if rows:
+                _write_start_apps_cache(path, rows, time.time())
+            return rows
+        except Exception:
             return ()
-        text = done.stdout.decode("utf-8", "replace").strip()
-        data = json.loads(text) if text else []
-        if isinstance(data, dict):
-            data = [data]
-        rows = tuple(
-            (str(row.get("Name") or ""), str(row.get("AppID") or ""))
-            for row in data
-            if isinstance(row, dict)
-        )
-        if rows:
-            _write_start_apps_cache(path, rows, time.time())
-        return rows
-    except Exception:
-        return ()
 
 
 def start_app_search(query: str) -> str | None:

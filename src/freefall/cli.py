@@ -253,6 +253,31 @@ def _perm_checks_windows() -> list[tuple[str, str, str]]:
 # A stuck audio driver can block PortAudio's format query forever; doctor gives up after this.
 _MIC_QUERY_TIMEOUT_S = 5.0
 
+# The live run's Start-apps prewarm tasks. Kept referenced (the loop holds only
+# a weak reference to a task) and consumed (an exception nobody retrieves is
+# reported at exit); the table is optional, so a failed load is not an error.
+_START_APPS_PREWARM: set[asyncio.Task] = set()
+
+
+def _prewarm_start_apps(load) -> None:
+    """Load the Start-apps table off the first turn that needs a name.
+
+    `load` is act/focus.py's start_apps: one PowerShell launch, 5 s on a
+    machine with 211 rows. It reads and writes a file, so a thread is right.
+    The thread cannot be interrupted: if the run ends within those seconds
+    (Ctrl+C early), the loop's default executor shutdown waits for it, up to
+    the subprocess timeout (8 s). A run normally lives minutes past this.
+    """
+    task = asyncio.create_task(asyncio.to_thread(load))
+    _START_APPS_PREWARM.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _START_APPS_PREWARM.discard(t)
+        if not t.cancelled():
+            t.exception()  # retrieved: the table is optional
+
+    task.add_done_callback(_done)
+
 
 def _call_with_timeout(fn, timeout_s: float) -> None:
     """Run fn on a daemon thread; raise TimeoutError if it has not returned in time.
@@ -1186,8 +1211,10 @@ async def _run_async(args, cfg: Config) -> int:
             executor.start_app_search = start_app_search
             # The Start-apps table is one PowerShell launch (5 s on one
             # machine): load it now, off the first turn that needs a name
-            # (act/focus.py start_apps reads the file it writes).
-            asyncio.create_task(asyncio.to_thread(start_apps))
+            # (act/focus.py start_apps reads the file it writes, and holds a
+            # lock so this load and a turn that needs the name at once do not
+            # each launch PowerShell).
+            _prewarm_start_apps(start_apps)
 
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
