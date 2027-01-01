@@ -521,6 +521,15 @@ SAME_LINE_QUIET_S = 1.0
 # 518 74 times in one reply). The next copy and the rest of the reply are
 # skipped, as for SAME_LINE_LIMIT, but without waiting for a quiet screen.
 SAME_LINE_HARD_LIMIT = 20
+# The same pointer action at the same point, across replies. A model stuck on
+# one keypad key or one taskbar icon writes it a few times at the end of every
+# reply (run 20261231-123404: click 110 500 six times a turn for five turns),
+# so a limit per reply never fires; this one is never reset by a new reply.
+# Points are bucketed (SAME_POINT_GRID pixels), so click 110 500 and click
+# 111 500 are the same point, and a reply that writes no pointer action does
+# not clear the count (click, press esc, click is still the same point).
+SAME_POINT_LIMIT = 20
+SAME_POINT_GRID = 8
 # A key line the client held back because an earlier line of the same turn
 # moved focus to a new window or field (Brain._focus_mover_feedback).
 # A line judged on an on-demand focus read whose element the line's table
@@ -545,6 +554,10 @@ CLICK_THEN_TYPE_FEEDBACK = (
     "end use focus #N, then press cmd+right, then type."
 )
 SAME_LINE_VERBS = frozenset({"click", "double", "drag", "scroll", "open", "el_press"})
+# The pointer actions counted across replies at one point (SAME_POINT_LIMIT).
+# Scroll is left out: scrolling down at the same point is how a long page is
+# read, and every scroll moves the screen.
+POINT_REPEAT_VERBS = frozenset({"click", "double", "drag"})
 # Windows' Start takes a moment to open after the Windows key: a key line
 # streamed right behind it reached the client 0.12 ms later, before Start
 # could take the keys, so "Notepad" and its Return went to the window in front
@@ -3084,6 +3097,13 @@ class Brain:
         self._same_run_line: str | None = None
         self._same_run_count = 0
         self._same_hard = False
+        # The same pointer point across replies (SAME_POINT_LIMIT): kept over
+        # a turn boundary, so a stuck model that writes a few copies every
+        # reply is caught (see SAME_POINT_LIMIT).
+        self._same_point_key: str | None = None
+        self._same_point_count = 0
+        self._same_point_hard = False
+        self._same_skipped_point: list[str] = []
         self._repeat_tail: str | None = None  # the entry (_action_entry) the turn repeat guard skipped last, this turn
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
         self._turn_typed = False  # this turn has a type line among its actions (type, write, type #N)
@@ -8196,7 +8216,15 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            if self._same_hard:
+            if self._same_point_hard:
+                self._same_skipped_point.append(cmd.as_written)
+                self._note_element(
+                    cmd,
+                    f"skipped: it was the same point {SAME_POINT_LIMIT} times in a row over the last replies; "
+                    "the rest of the reply was skipped",
+                )
+                self.print(f"  SKIPPED {cmd.raw}: the same point again and again, reply after reply")
+            elif self._same_hard:
                 self._same_skipped_hard.append(cmd.as_written)
                 self._note_element(
                     cmd,
@@ -10260,6 +10288,23 @@ class Brain:
             return f"{cmd.as_written} (pressed at {x} {y})"
         return cmd.as_written
 
+    def _pointer_point_key(self, cmd: Command) -> str | None:
+        """A pointer action as "verb:point", the point bucketed to
+        SAME_POINT_GRID pixels, or None for any other line. `click 110 500`
+        and `click 111 500` are one key; so is a drag started there.
+        `_posted_pointer` is not used: the point the model wrote is what
+        repeats."""
+        if cmd.verb not in POINT_REPEAT_VERBS:
+            return None
+        args = cmd.args
+        try:
+            x, y = float(args.get("x")), float(args.get("y"))
+        except (TypeError, ValueError):
+            return None
+        bx, by = int(x // SAME_POINT_GRID), int(y // SAME_POINT_GRID)
+        button = args.get("button")
+        return f"{cmd.verb} {bx} {by}" + (f" {button}" if button else "")
+
     def _same_line_stuck(self, cmd: Command) -> bool:
         """True when `cmd` is one more copy of the action line this reply has
         run SAME_LINE_LIMIT times in a row while the screen showed no change
@@ -10268,9 +10313,17 @@ class Brain:
         stepper's "+", a game move) runs up to SAME_LINE_HARD_LIMIT copies in
         a row; after that the same line in one reply is stuck even though the
         screen changes (a calculator keypad click changes the display every
-        time; run 20261230-170955 clicked the same key 74 times). Dry run and
-        Guide act on nothing, and routine steps and instant commands (no model
-        turn) are not a model repeating itself, so they never skip here."""
+        time; run 20261230-170955 clicked the same key 74 times).
+
+        A pointer action at the same point is also counted across replies
+        (SAME_POINT_LIMIT): a model stuck on one keypad key or one taskbar
+        icon writes it a few times at the end of every reply, which no limit
+        per reply catches (run 20261231-123404: six a turn for five turns).
+        That count is not reset by a new reply, by a changed screen, or by a
+        line that is not a pointer action; it is reset by a pointer action at
+        another point. Dry run and Guide act on nothing, and routine steps and
+        instant commands (no model turn) are not a model repeating itself, so
+        they never skip here."""
         if self.cfg.dry_run or self.cfg.guide or self._turn_no < 1:
             return False
         changes = getattr(self.ring, "changes", None)
@@ -10282,12 +10335,23 @@ class Brain:
             self._same_run_line, self._same_run_count = cmd.as_written, 0
         if self._same_count >= SAME_LINE_LIMIT and now - self._same_since >= SAME_LINE_QUIET_S:
             self._same_hard = False
+            self._same_point_hard = False
             return True
         if self._same_run_count >= SAME_LINE_HARD_LIMIT:
             self._same_hard = True
+            self._same_point_hard = False
             return True
         self._same_count += 1
         self._same_run_count += 1
+        point = self._pointer_point_key(cmd)
+        if point is not None:
+            if point != self._same_point_key:
+                self._same_point_key, self._same_point_count = point, 0
+            if self._same_point_count >= SAME_POINT_LIMIT:
+                self._same_hard = False
+                self._same_point_hard = True
+                return True
+            self._same_point_count += 1
         return False
 
     def _repeats_typing(self) -> bool:
@@ -12853,9 +12917,19 @@ class Brain:
                     "in one reply, so the next copy and the rest of that reply were skipped. Look at the "
                     "screen and do something different, or say what is blocking you."
                 )
+            for line in self._same_skipped_point:
+                self.feedback.append(
+                    f"The same point was clicked again and again: {line} ran {SAME_POINT_LIMIT} times over the "
+                    "last replies, so the next copy and the rest of that reply were skipped. That point does not "
+                    "do what you expect: look at the screen, use type/keys, or say what is blocking you."
+                )
             self._same_line, self._same_count, self._same_changes, self._same_skipped = None, 0, None, []
             self._same_skipped_hard = []
+            self._same_skipped_point = []
             self._same_run_line, self._same_run_count, self._same_hard = None, 0, False
+            # The same-point count is kept across replies on purpose
+            # (SAME_POINT_LIMIT); only its verdict for this reply is cleared.
+            self._same_point_hard = False
             self._repeat_tail = None
             self._turn_typed = self._turn_submits = self._turn_entered = self._turn_launches = False
             self._turn_typed_texts = []

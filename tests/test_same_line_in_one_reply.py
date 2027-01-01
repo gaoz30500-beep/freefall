@@ -10,7 +10,7 @@ nothing real is clicked.
 
 import asyncio
 
-from freefall.brain.loop import SAME_LINE_HARD_LIMIT, SAME_LINE_LIMIT
+from freefall.brain.loop import SAME_LINE_HARD_LIMIT, SAME_LINE_LIMIT, SAME_POINT_LIMIT
 from freefall.decide.fake import FakeDecider
 from freefall.types import Frame
 from test_brain import DISPLAY, _clicks, _live, make
@@ -99,12 +99,15 @@ def test_dry_run_shows_every_line():
 
 def test_the_same_capped_reply_every_turn_still_ends_as_stuck():
     """Review: the turn guard used to see only the copies up to the cap, so
-    the copies after them ran again and the run burned every turn."""
+    the copies after them ran again and the run burned every turn. The
+    same-point count (SAME_POINT_LIMIT) carries over the turn boundary, so
+    the third reply is cut earlier than the per-reply cap would."""
     brain, provider, backend, _ = _live(["click 746 519\n" * 115], max_turns=6)
     _each_action_takes(brain, 0.15)
     result = asyncio.run(brain.run("add the title"))
     assert result.status == "stuck" and result.turns == 3, result
-    assert _clicks(backend) == 2 * SAME_LINE_LIMIT and len(provider.calls) == 3
+    assert 2 * SAME_LINE_LIMIT <= _clicks(backend) <= SAME_POINT_LIMIT
+    assert len(provider.calls) == 3
 
 
 def test_a_held_key_is_let_go_when_the_cap_stops_the_reply():
@@ -138,3 +141,46 @@ def test_a_screen_changing_click_repeated_74_times_stops_at_the_hard_limit():
     assert "wrote click 746 519 again and again" in told
     assert f"ran {SAME_LINE_HARD_LIMIT} times in a row in one reply" in told
     assert "the next copy and the rest of that reply were skipped" in told
+
+
+def test_six_copies_a_reply_at_one_point_stop_across_replies():
+    """Run 20261231-123404: a calculator keypad click (110 500) went six
+    times at the end of five replies in a row, each click changing the
+    display, so the per-reply limits never fired. The same-point count does,
+    on the reply that passes SAME_POINT_LIMIT."""
+    reply = "click 110 500\n" * 6
+    brain, provider, backend, _ = _live([reply] * 6, max_turns=6)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("add 100 and 300 in Calculator"))
+    assert _clicks(backend) == SAME_POINT_LIMIT, result
+    assert result.status == "max_turns", result  # every click changed the screen: no repeat streak
+    told = provider.calls[-1]["messages"][1].content
+    assert "The same point was clicked again and again" in told
+    assert f"{SAME_POINT_LIMIT} times over the last replies" in told
+
+
+def test_a_click_one_pixel_away_is_the_same_point():
+    """The model that jitters the coordinate is still on one keypad key."""
+    reply = "click 110 500\nclick 111 500\n" * 4
+    brain, _, backend, _ = _live([reply] * 6, max_turns=6)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("add 100 and 300 in Calculator"))
+    assert _clicks(backend) == SAME_POINT_LIMIT, result
+
+
+def test_a_key_between_the_copies_does_not_clear_the_point():
+    """click, press esc, click is the same stuck point, not progress."""
+    reply = "click 110 500\npress esc\n" * 3
+    brain, _, backend, _ = _live([reply] * 8, max_turns=8)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("add 100 and 300 in Calculator"))
+    assert _clicks(backend) == SAME_POINT_LIMIT, result
+
+
+def test_a_scroll_at_one_point_is_never_the_stuck_point():
+    """Reading a long page scrolls at the same point many times: that is
+    progress, and every scroll moves the screen."""
+    brain, _, _, _ = _live(["scroll 640 400 0 120\n"] * 4, max_turns=8)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("read the page to the end"))
+    assert not [t for t in result.timings if t.extra.get("repeat_skipped")]
