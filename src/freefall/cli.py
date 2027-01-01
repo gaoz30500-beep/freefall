@@ -1178,12 +1178,16 @@ async def _run_async(args, cfg: Config) -> int:
         # window back, minimized or behind, without a taskbar click or the
         # Start menu (act/executor.py, act/focus.py). Elsewhere the front app
         # has no such lookup and `open` keeps needing the app client.
-        from .act.focus import make_front_app as _make_front_app, start_app_search
+        from .act.focus import make_front_app as _make_front_app, start_app_search, start_apps
 
         _opener = _make_front_app()
         executor.open_app_named = getattr(_opener, "open_named", None)
         if sys.platform == "win32":
             executor.start_app_search = start_app_search
+            # The Start-apps table is one PowerShell launch (5 s on one
+            # machine): load it now, off the first turn that needs a name
+            # (act/focus.py start_apps reads the file it writes).
+            asyncio.create_task(asyncio.to_thread(start_apps))
 
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 

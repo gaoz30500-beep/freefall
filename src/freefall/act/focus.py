@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Protocol
 
@@ -512,13 +514,67 @@ def _is_app_row(name: str, appid: str) -> bool:
     return _DOC_APPID.search(appid.strip()) is None
 
 
+START_APPS_CACHE_S = 3 * 24 * 3600  # a week of installs is not worth a 5 s stall every run
+
+
+def start_apps_cache_path() -> Path:
+    """Where the Start-apps table is kept between runs: under LOCALAPPDATA
+    (the run may be launched from anywhere), `_APPDATA` on a system without
+    it."""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    root = Path(base) if base else Path.home()
+    return root / "freefall" / "start-apps.json"
+
+
+def _read_start_apps_cache(path: Path, now: float) -> tuple[tuple[str, str], ...]:
+    """The table written by an earlier run, when it is younger than
+    START_APPS_CACHE_S and readable; () otherwise."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or now - float(data.get("t", 0)) > START_APPS_CACHE_S:
+            return ()
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return ()
+        table = tuple(
+            (str(row[0]), str(row[1])) for row in rows if isinstance(row, list) and len(row) == 2
+        )
+        return table if table else ()
+    except (OSError, ValueError, TypeError):
+        return ()
+
+
+def _write_start_apps_cache(path: Path, rows: tuple[tuple[str, str], ...], now: float) -> None:
+    """Keep the table for the next run. A failure is not an error: the next
+    run reads Get-StartApps again."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"t": now, "rows": [list(row) for row in rows]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 @functools.cache
 def start_apps() -> tuple[tuple[str, str], ...]:
     """Windows: the Start menu's apps as (Name, AppID) pairs, from the shell's
-    Get-StartApps (PowerShell, read once per process). Empty off Windows or on
-    any error. The Name is the localized words the Start search matches."""
+    Get-StartApps (PowerShell), read once per process and kept on disk for
+    START_APPS_CACHE_S. Empty off Windows or on any error. The Name is the
+    localized words the Start search matches.
+
+    The PowerShell call is a process launch and took 5.1 s on one machine
+    (211 rows), inside the turn that needed the name (act/executor.py,
+    _open_live). The run's first call reads the file instead; the runner
+    loads it in the background at start (cli.py) so even that is off the
+    turn."""
     if sys.platform != "win32":
         return ()
+    path = start_apps_cache_path()
+    cached = _read_start_apps_cache(path, time.time())
+    if cached:
+        return cached
     try:
         script = (
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
@@ -537,11 +593,14 @@ def start_apps() -> tuple[tuple[str, str], ...]:
         data = json.loads(text) if text else []
         if isinstance(data, dict):
             data = [data]
-        return tuple(
+        rows = tuple(
             (str(row.get("Name") or ""), str(row.get("AppID") or ""))
             for row in data
             if isinstance(row, dict)
         )
+        if rows:
+            _write_start_apps_cache(path, rows, time.time())
+        return rows
     except Exception:
         return ()
 
