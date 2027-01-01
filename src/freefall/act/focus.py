@@ -434,31 +434,82 @@ def match_start_app(query: str, apps) -> str | None:
     spaces and `.exe` ignored) win; then an AppID that contains the query
     (`calc` in `Microsoft.WindowsCalculator_...`, public #3172: the localized
     Start search finds 计算器, not "calc"); then a Name that contains it.
-    Queries shorter than 3 characters only match exactly."""
+    Queries shorter than 3 characters only match exactly.
+
+    A name is only returned when it is the one answer: the Start list holds
+    shortcuts to help pages and release notes (Git Release Notes,
+    Documentation for UWP Apps), whose AppID is a document, and one app's
+    AppID often carries another's word (`office` in `Microsoft.Office.*`,
+    `notes` in both 便笺 and OneNote). Two answers are no answer: starting
+    the wrong app is worse than typing the exe name the model wrote (run
+    20261231: browser.exe -> AdsPower Browser, note.exe -> Git Release
+    Notes). A word that names any app of a kind (browser, office, player) is
+    never resolved this way. Document shortcuts are dropped first."""
     q = _start_key(query)
     if not q:
         return None
-    rows = [(str(name or ""), str(appid or "")) for name, appid in apps]
-    for name, appid in rows:
-        if q in (_start_key(appid), _start_key(name)):
-            return name or None
-    if len(q) >= 3:
-        for name, appid in rows:
-            if q in _start_key(appid):
-                return name or None
-        if q.endswith("app") and len(q) > 4:
-            # A Store app's package exe carries an "App" suffix
-            # (CalculatorApp.exe for 计算器; the AppID holds
-            # "WindowsCalculator"): try the name without it too.
-            short = q[: -len("app")]
-            if len(short) >= 3:
-                for name, appid in rows:
-                    if short in _start_key(appid):
-                        return name or None
-        for name, appid in rows:
-            if q in _start_key(name):
-                return name or None
-    return None
+    if q in GENERIC_APP_WORDS:
+        return None
+    rows = [
+        (str(name or ""), str(appid or ""))
+        for name, appid in apps
+        if _is_app_row(str(name or ""), str(appid or ""))
+    ]
+    found = _pick_start_name([name for name, appid in rows if q in (_start_key(appid), _start_key(name))])
+    if found is not _NO_START_MATCH:
+        return found if isinstance(found, str) else None
+    if len(q) < 3:
+        return None
+    found = _pick_start_name([name for name, appid in rows if q in _start_key(appid)])
+    if found is not _NO_START_MATCH:
+        return found if isinstance(found, str) else None
+    if q.endswith("app") and len(q) > 4:
+        # A Store app's package exe carries an "App" suffix (CalculatorApp.exe
+        # for 计算器; the AppID holds "WindowsCalculator"): try it without.
+        short = q[: -len("app")]
+        if len(short) >= 3:
+            found = _pick_start_name([name for name, appid in rows if short in _start_key(appid)])
+            if found is not _NO_START_MATCH:
+                return found if isinstance(found, str) else None
+    found = _pick_start_name([name for name, appid in rows if q in _start_key(name)])
+    return found if isinstance(found, str) else None
+
+
+# The two answers a match level can give besides one name: no row matched,
+# and several did. Several stops the search (see match_start_app): it does
+# not fall through to the next level, or `note` would skip the ambiguous
+# AppIDs (便笺, OneNote) and settle on whichever Name contains it.
+_NO_START_MATCH = object()
+_AMBIGUOUS = object()
+
+
+def _pick_start_name(names: list[str]) -> str | object:
+    uniq = list(dict.fromkeys(n for n in names if n))
+    if not uniq:
+        return _NO_START_MATCH
+    return uniq[0] if len(uniq) == 1 else _AMBIGUOUS
+
+
+# Words a task uses for "an app of that kind", not for one app: resolving
+# them through the Start list starts an arbitrary one of them (browser.exe
+# hit AdsPower Browser, the one Start name that contains "browser").
+GENERIC_APP_WORDS = frozenset(
+    {"browser", "app", "apps", "program", "office", "editor", "chat", "mail", "player", "tool"}
+)
+# A Start row whose AppID is a document, a help file or a web page: a
+# shortcut to read something, not an app to start (`E:\Git\ReleaseNotes.html`,
+# `E:\7-ZIP\7-zip.chm`, `https://...`). Paths to `.exe` files are apps.
+_DOC_APPID = re.compile(
+    r"(\.(chm|txt|html?|url|htm|pdf|md|rtf|docx?|xlsx?|pptx?|log|ini|json|xml|readme)$)|^https?:",
+    re.IGNORECASE,
+)
+
+
+def _is_app_row(name: str, appid: str) -> bool:
+    """Is this Get-StartApps row an app to start (not a document shortcut)?"""
+    if not name.strip() or not appid.strip():
+        return False
+    return _DOC_APPID.search(appid.strip()) is None
 
 
 @functools.cache

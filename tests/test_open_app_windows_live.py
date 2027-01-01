@@ -141,6 +141,54 @@ def test_a_start_app_is_matched_by_exe_name_or_display_name(monkeypatch):
     assert focus.start_app_search("calc.exe") is None
 
 
+# The Start list of one real machine (2027-01-01), cut to the rows that make
+# the point: document shortcuts, and AppIDs that carry another app's word.
+REAL_ROWS = (
+    ("7-Zip File Manager", "E:\\7-ZIP\\7zFM.exe"),
+    ("Git Release Notes", "E:\\Git\\ReleaseNotes.html"),
+    ("Documentation for UWP Apps", "E:\\Windows Kits\\10\\Shortcuts\\UWPAppsDocumentation.url"),
+    ("FAQ", "https://github.com/tesseract-ocr/tesseract/wiki/FAQ"),
+    ("便笺", "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"),
+    ("Onenote", "Microsoft.Office.ONENOTE.EXE.15"),
+    ("Access", "Microsoft.Office.MSACCESS.EXE.15"),
+    ("AdsPower Browser", "com.adspower.global"),
+    ("参考文档", "http://docs.oracle.com/javase/22/index.html"),
+)
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["browser.exe", "note.exe", "office.exe", "app.exe", "music.exe", "player.exe"],
+)
+def test_a_generic_word_or_two_candidates_start_nothing(query):
+    """Starting the wrong app is worse than keeping the exe name the model
+    wrote: `browser.exe` matched AdsPower Browser (the only Start name with
+    "browser"), `note.exe` matched Git Release Notes, `office.exe` matched
+    Access — all with no second candidate to warn anyone."""
+    from freefall.act import focus
+
+    assert focus.match_start_app(query, REAL_ROWS) is None
+
+
+@pytest.mark.parametrize("query", ["7zFM.exe", "7-Zip File Manager", "onenote.exe", "msaccess.exe"])
+def test_a_real_app_still_matches_by_exe_name(query):
+    from freefall.act import focus
+
+    assert focus.match_start_app(query, REAL_ROWS) is not None
+
+
+def test_a_document_shortcut_is_never_the_start_name(monkeypatch):
+    """`Git Release Notes`'s AppID is a .html file and `FAQ`'s is a URL: they
+    are things to read, and the words they contain belong to no app. `notes`
+    still finds 便笺 (Sticky Notes), the app whose AppID holds the word."""
+    from freefall.act import focus
+
+    assert focus.match_start_app("release", REAL_ROWS) is None
+    assert focus.match_start_app("faq", REAL_ROWS) is None
+    assert focus.match_start_app("notes", REAL_ROWS) == "便笺"
+    assert focus.match_start_app("documentation", REAL_ROWS) is None
+
+
 def test_the_windows_prompt_offers_open_and_warns_off_the_taskbar():
     for app_client in (False, True):
         prompt = system_prompt(platform="windows", app_client=app_client)

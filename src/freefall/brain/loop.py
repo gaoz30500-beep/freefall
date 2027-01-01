@@ -27,6 +27,7 @@ from ..act.focus import (
     TRANSIENT_KINDS,
     WINDOWS_FRAME_HOSTS,
     FrontApp,
+    _exe_key,
     bring_to_front,
     bring_window_to_front,
     title_matches_app,
@@ -460,6 +461,46 @@ AFTER_ACK_FRAME_S = 0.5
 START_SEARCH_WAIT_TRIES = 25  # x 0.2 s = 5 s (a cold Start search can take a second or two)
 START_APP_WAIT_TRIES = 60  # x 0.2 s = 12 s (a Store app can take ~10 s to come forward)
 START_WAIT_POLL_S = 0.2
+# Executables that show a web page, not the app the Start search was asked
+# for (a name the Start index does not know searches the web: the browser
+# window it opens is new too, and must not be taken as the started app).
+BROWSER_EXES = frozenset(
+    {
+        "msedge",
+        "chrome",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "chromium",
+        "360se",
+        "360chrome",
+        "qqbrowser",
+        "sogouexplorer",
+        "liebao",
+        "quark",
+    }
+)
+
+
+async def _new_window_is_a_web_result(front_app, pid: int, app: str) -> bool:
+    """Is the window that came forward a browser holding a web result, where
+    an app was asked for? The Start search shows a Bing page for a name its
+    index does not know, and that page's browser window is as new as a
+    started app's. Only a browser is judged here: an app whose window title
+    differs from its Start name (终端 vs "Windows PowerShell") is still taken,
+    as before. Unknown (no bundle_id, or it cannot be read): not a web
+    result, so nothing changes."""
+    if _exe_key(app) in BROWSER_EXES:
+        return False  # the browser was asked for
+    reader = getattr(front_app, "bundle_id", None)
+    if not callable(reader):
+        return False
+    try:
+        exe = await asyncio.to_thread(reader, pid) or ""
+    except Exception:
+        return False
+    return _exe_key(exe) in BROWSER_EXES
 # Apps a pending click is never typed into, without asking (lower case):
 # password, authorization and Touch ID sheets, Gatekeeper and other system
 # dialogs, notification alerts. CoreServicesUIAgent's real id is
@@ -7806,6 +7847,7 @@ class Brain:
         lookup = getattr(self.executor, "open_app_named", None)
         answered_in = self._answered_in
         app_name = name or app
+        unverified = False  # a new window that does not name the app was seen
         for _ in range(START_APP_WAIT_TRIES):
             if self.killswitch.stopped:
                 return False
@@ -7827,9 +7869,21 @@ class Brain:
                 front, kind = await asyncio.to_thread(self._read_front)
                 if front is not None and front != answered_in and kind is None:
                     new_pid = known_pids is None or front not in known_pids
-                    by_title = False if new_pid else await self._front_title_matches(app_name)
-                    if new_pid or by_title:
-                        pid, via = front, ("new_window" if new_pid else "window_title")
+                    if new_pid:
+                        # A window that was not there before the Return is the
+                        # app the search started — unless it is a browser the
+                        # search itself opened: a name the Start index does not
+                        # know is a web result, and the browser window that
+                        # shows it is new too (public #3172). That one is not
+                        # taken as the app; the wait goes on, so a slow app
+                        # still counts and a mistake leaves no target instead
+                        # of typing into a web page.
+                        if await _new_window_is_a_web_result(self.front_app, front, app):
+                            unverified = True
+                        else:
+                            pid, via = front, "new_window"
+                    elif await self._front_title_matches(app_name):
+                        pid, via = front, "window_title"
             if pid is not None and pid != answered_in:
                 front = await asyncio.to_thread(self.front_app.front_pid)
                 if front == pid:
@@ -7853,6 +7907,11 @@ class Brain:
                     await self._fresh_frame_after(self.clock.now())
                     return True
             await asyncio.sleep(START_WAIT_POLL_S)
+        if unverified:
+            # A window came forward that was not there before the Return, but
+            # it does not name the app: it is left as no target rather than
+            # typed into (the run reads the feedback and says what it found).
+            self._log("start_search", line="new_window_unverified", app=str(app_name))
         return False
 
     async def _fresh_frame_after(self, t: float) -> None:

@@ -574,6 +574,41 @@ def test_declining_the_start_twice_ends_as_stuck_not_as_nothing_ran(monkeypatch)
     assert "same actions" in (result.error or "")
 
 
+def test_a_browser_web_result_is_not_taken_as_the_started_app(monkeypatch):
+    """A name the Start index does not know searches the web: the browser
+    window that shows the result is new too, and typing into it is worse
+    than no target."""
+    brain, front, _asked, _ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "计算器"
+    )
+    front.bundle_id = lambda pid: "chrome.exe"
+    events = []
+    brain.telemetry = SimpleNamespace(event=lambda t, **kw: events.append((t, kw)))
+    assert asyncio.run(brain._start_from_search(ok('open "calc.exe"'), brain.ring.newest())) is False
+    assert brain._refocus_target is None
+    assert ("start_search", {"line": "new_window_unverified", "app": "计算器"}) in events
+
+
+def test_a_browser_the_search_was_asked_for_is_taken(monkeypatch):
+    brain, front, _asked, _ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "Microsoft Edge"
+    )
+    front.bundle_id = lambda pid: "msedge.exe"
+    assert asyncio.run(brain._start_from_search(ok('open "msedge.exe"'), brain.ring.newest())) is True
+    assert brain._refocus_target == 5555
+
+
+def test_another_apps_new_window_is_still_taken(monkeypatch):
+    """The guard judges a browser only: an app whose window title differs
+    from its Start name (终端, "Windows PowerShell") is still the target."""
+    brain, front, _asked, _ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "终端"
+    )
+    front.bundle_id = lambda pid: "windowsterminal.exe"
+    assert asyncio.run(brain._start_from_search(ok('open "wt.exe"'), brain.ring.newest())) is True
+    assert brain._refocus_target == 5555
+
+
 def test_a_started_app_waits_for_a_fresh_screenshot():
     # The frame in the ring may still be the Start-menu search screen from
     # before the launch (runs 20261230-172347 / 174329): the next turn waits
