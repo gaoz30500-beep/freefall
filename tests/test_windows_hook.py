@@ -56,6 +56,37 @@ def test_esc_keycode_is_windows_vk_escape():
     assert ks.stopped
 
 
+def test_an_event_keeps_the_time_it_happened():
+    """The hook hands a batch over late (770 moves in one burst, run
+    20270101-144616); each event carries its own tick, anchored on the tick
+    and the monotonic clock read now, so a move made 0.77 s before the
+    callback is stamped 0.77 s earlier."""
+    from freefall.act.interrupt_win import event_time
+
+    assert event_time(49_230, now=100.0, tick_now=50_000) == pytest.approx(99.23)
+
+
+def test_a_zeroed_or_ancient_tick_is_the_time_now():
+    from freefall.act.interrupt_win import event_time
+
+    assert event_time(0, now=100.0, tick_now=5_000_000) == 100.0  # 83 min back
+    assert event_time(50_000, now=100.0, tick_now=50_000) == 100.0  # now
+
+
+def test_a_tick_that_wrapped_still_reads_as_just_before_now():
+    """The 32-bit tick wraps every 49.7 days: 0.8 s before a wrapped 500 is
+    2**32 - 300, not 49 days ago."""
+    from freefall.act.interrupt_win import TICK_WRAP_MS, event_time
+
+    assert event_time(TICK_WRAP_MS - 300, now=100.0, tick_now=500) == pytest.approx(99.2)
+
+
+def test_a_tick_from_the_future_is_the_time_now():
+    from freefall.act.interrupt_win import event_time
+
+    assert event_time(60_000, now=100.0, tick_now=50_000) == 100.0
+
+
 def test_hooks_install_and_stop_cleanly():
     from freefall.act.interrupt import UserInputMonitor
     from freefall.safety.killswitch import KillSwitch

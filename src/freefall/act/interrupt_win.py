@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import threading
+import time
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG
@@ -67,6 +68,35 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
 
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
+# GetTickCount / MSLLHOOKSTRUCT.time is a 32-bit millisecond tick since boot:
+# it wraps every 49.7 days.
+TICK_WRAP_MS = 2**32
+# A queued batch older than this is not trusted to share the tick domain of
+# the clock read now (a wrapped or zeroed `time`), so it is timestamped now.
+TICK_STALE_MS = 60_000
+
+
+def event_time(ms_tick: int, now: float | None = None, tick_now: int | None = None) -> float:
+    """`time.monotonic()` when the event the hook reports happened.
+
+    The low-level hook can hand a whole batch over late: a capture holds the
+    GIL and 770 mouse moves arrive in one burst (run 20270101-144616, 768 of
+    them inside 0.6 ms). Stamped with the moment the callback ran, a move made
+    before a confirmation looks like a takeover made right after it, and the
+    line the user had just approved is skipped. The event's own tick is
+    anchored on the tick and the monotonic clock read now; `ms_tick` in the
+    future (a tick wrap, a zeroed field) is stamped now.
+    """
+    now = time.monotonic() if now is None else now
+    if tick_now is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+        tick_now = int(kernel32.GetTickCount64())
+    back = (int(tick_now) - int(ms_tick)) % TICK_WRAP_MS
+    if back >= TICK_STALE_MS:
+        return now
+    return now - back / 1000.0
+
 
 def key_event(wparam: int, info: KBDLLHOOKSTRUCT) -> tuple[str, int, bool] | None:
     """(kind, virtual-key code, tagged) for key-down events, else None."""
@@ -121,10 +151,13 @@ def run_hook(monitor) -> None:
     def keyboard_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = key_event(int(wparam), KBDLLHOOKSTRUCT.from_address(int(lparam)))
+                info = KBDLLHOOKSTRUCT.from_address(int(lparam))
+                parsed = key_event(int(wparam), info)
                 if parsed:
                     kind, keycode, tagged = parsed
-                    monitor.handle(kind, keycode, tagged)
+                    # The event's own time, not the moment this callback ran:
+                    # a queued batch is handed over late (event_time).
+                    monitor.handle(kind, keycode, tagged, now=event_time(info.time))
             except Exception:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
@@ -132,10 +165,11 @@ def run_hook(monitor) -> None:
     def mouse_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
+                info = MSLLHOOKSTRUCT.from_address(int(lparam))
+                parsed = mouse_event(int(wparam), info)
                 if parsed:
                     kind, tagged = parsed
-                    monitor.handle(kind, None, tagged)
+                    monitor.handle(kind, None, tagged, now=event_time(info.time))
             except Exception:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
