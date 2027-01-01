@@ -1,12 +1,14 @@
-"""Windows live: an already-open app whose window is hung is not activated.
+"""Windows live: an already-open app whose window is hung.
 
 `open "msedge.exe"` and the Start-menu start look a running app's window up by
 its executable name. A hung window (IsHungAppWindow: its thread is not
 answering messages) would take SetForegroundWindow and then swallow every key
-of the approved line. Such a window is now skipped (logged as refocus result
-`window_hung`) and the app's next usable window is taken; when no usable
-window is left the lookup returns None and `open` follows the Start-menu
-path. Offline: fake Win32, no real window is touched.
+of the approved line. Such a window is passed over for one of the app that
+answers, and logged as refocus result `window_hung`. When every window of the
+app is hung the topmost one is activated anyway (`window_hung_activated`):
+activating a slow window costs a turn, but returning None sends `open` to the
+Start menu, which starts one more copy of an app that is already running. Off
+line: fake Win32, no real window is touched.
 """
 
 import asyncio
@@ -106,7 +108,7 @@ def test_a_hung_window_is_skipped_for_the_apps_next_usable_window(monkeypatch):
 
     assert app.open_named("msedge.exe") == (12, MSEDGE)
     assert activated == [(12, MSEDGE)]  # the hung 11 was never activated
-    assert ("refocus", {"line": "open", "result": "window_hung"}) in events
+    assert ("refocus", {"target": "msedge", "result": "window_hung"}) in events
 
 
 def test_a_hung_window_of_another_app_is_not_skipped_as_this_apps(monkeypatch):
@@ -116,18 +118,20 @@ def test_a_hung_window_of_another_app_is_not_skipped_as_this_apps(monkeypatch):
 
     assert app.open_named("msedge.exe") == (12, MSEDGE)
     assert activated == [(12, MSEDGE)]
-    assert ("refocus", {"line": "open", "result": "window_hung"}) not in events
+    assert ("refocus", {"target": "msedge", "result": "window_hung"}) not in events
 
 
-def test_open_with_only_a_hung_window_finds_nothing_to_activate(monkeypatch):
-    # The app has only a hung window: nothing is activated and the lookup
-    # returns None, so `open` follows the Start-menu path.
+def test_open_with_only_a_hung_window_activates_it_instead_of_starting_a_copy(monkeypatch):
+    # The app's only window is hung: it is activated anyway and logged as
+    # window_hung_activated. Returning None would send `open` to the Start
+    # menu and start a second copy of an app that is already running.
     windows = [(11, MSEDGE), (21, NOTEPAD)]
     app, activated, events = fake_front(monkeypatch, windows, hung={11})
 
-    assert app.open_named("msedge.exe") is None
-    assert activated == []
-    assert ("refocus", {"line": "open", "result": "window_hung"}) in events
+    assert app.open_named("msedge.exe") == (11, MSEDGE)
+    assert activated == [(11, MSEDGE)]
+    assert ("refocus", {"target": "msedge", "result": "window_hung"}) in events
+    assert ("refocus", {"target": "msedge", "result": "window_hung_activated"}) in events
 
 
 def test_open_dispatch_skips_the_hung_window_and_logs_it_in_the_brain(monkeypatch):
@@ -154,7 +158,7 @@ def test_open_dispatch_skips_the_hung_window_and_logs_it_in_the_brain(monkeypatc
 
     assert activated == [(12, MSEDGE)]
     assert brain._opened == "msedge.exe"
-    assert ("refocus", {"line": "open", "result": "window_hung"}) in logged
+    assert ("refocus", {"target": "msedge", "result": "window_hung"}) in logged
     assert "error" not in t.extra and not brain.killswitch.stopped
 
 

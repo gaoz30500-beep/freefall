@@ -611,14 +611,18 @@ class WindowsFrontApp:
     def _named_window(self, key: str) -> tuple[int, int] | None:
         """The topmost visible unowned app window (EnumWindows goes top down)
         of a process whose executable is `key`, or of a Store app it hosts.
-        A hung window (`_window_hung`) is skipped, not activated, and logged
-        (`refocus` result `window_hung`): the app's next usable window is
-        taken instead. None when no usable window of the app is running
-        (only hung ones, or none): `open` then falls to the Start menu."""
+        A hung window (`_window_hung`) is passed over for a window of the app
+        that answers, and logged (`refocus` result `window_hung`); when every
+        window of the app is hung, the topmost hung one is returned and
+        logged as `window_hung_activated`. None only when the app has no
+        window at all: `open` then falls to the Start menu, which starts one
+        more copy of an app that is already running (public #3172: activating
+        a slow window costs a turn, a second copy costs the task)."""
         if not key:
             return None
         w = _win32()
         found = []
+        hung = []
 
         def visit(hwnd, _):
             if not w.user32.IsWindowVisible(hwnd) or w.user32.GetWindow(hwnd, GW_OWNER):
@@ -633,24 +637,31 @@ class WindowsFrontApp:
                 if hosted is None or _exe_key(self.bundle_id(hosted) or "") != key:
                     return True
             if self._window_hung(hwnd):
-                self._note("refocus", line="open", result="window_hung")
-                return True  # skip it: try the app's next window
+                self._note("refocus", target=key, result="window_hung")
+                hung.append((int(hwnd), pid))
+                return True  # prefer the app's next window that answers
             found.append((int(hwnd), pid))
             return False
 
         w.user32.EnumWindows(w.enum_proc(visit), 0)
-        return found[0] if found else None
+        if found:
+            return found[0]
+        if hung:
+            self._note("refocus", target=key, result="window_hung_activated")
+            return hung[0]
+        return None
 
     def _named_window_title(self, words: str) -> tuple[int, int] | None:
         """The topmost visible unowned app window whose title names the app
         `words` (its Start-menu display name): the fallback when the exe
         names do not line up (a Store app: calc.exe / CalculatorApp.exe /
-        ApplicationFrameHost.exe). A hung window is skipped and logged like
-        `_named_window`."""
+        ApplicationFrameHost.exe). A hung window is passed over and logged
+        like `_named_window`, and returned when it is the app's only one."""
         if not _start_key(words):
             return None
         w = _win32()
         found = []
+        hung = []
 
         def visit(hwnd, _):
             if not w.user32.IsWindowVisible(hwnd) or w.user32.GetWindow(hwnd, GW_OWNER):
@@ -664,13 +675,19 @@ class WindowsFrontApp:
             if not title_matches_app(self.window_title(int(hwnd), pid) or "", words, hosted=hosted):
                 return True
             if self._window_hung(hwnd):
-                self._note("refocus", line="open", result="window_hung")
+                self._note("refocus", target=words, result="window_hung")
+                hung.append((int(hwnd), pid))
                 return True
             found.append((int(hwnd), pid))
             return False
 
         w.user32.EnumWindows(w.enum_proc(visit), 0)
-        return found[0] if found else None
+        if found:
+            return found[0]
+        if hung:
+            self._note("refocus", target=words, result="window_hung_activated")
+            return hung[0]
+        return None
 
     def app_window_pids(self) -> set[int]:
         """The process ids of the top-level app windows on the desktop now
