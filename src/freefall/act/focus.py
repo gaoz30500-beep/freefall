@@ -434,10 +434,11 @@ def match_start_app(query: str, apps) -> str | None:
     app that matches an `open` argument (an exe name like `calc.exe` or a
     display name like `Microsoft Edge`), or None when no app matches and the
     caller keeps the exe name. Exact matches of the AppID or Name (case,
-    spaces and `.exe` ignored) win; then an AppID that contains the query
-    (`calc` in `Microsoft.WindowsCalculator_...`, public #3172: the localized
-    Start search finds 计算器, not "calc"); then a Name that contains it.
-    Queries shorter than 3 characters only match exactly.
+    spaces and `.exe` ignored) win — `mail.exe` is the app Start calls "Mail"
+    even though `mail` also names a kind of app; then an AppID that contains
+    the query (`calc` in `Microsoft.WindowsCalculator_...`, public #3172: the
+    localized Start search finds 计算器, not "calc"); then a Name that contains
+    it. Queries shorter than 3 characters only match exactly.
 
     A name is only returned when it is the one answer: the Start list holds
     shortcuts to help pages and release notes (Git Release Notes,
@@ -447,17 +448,24 @@ def match_start_app(query: str, apps) -> str | None:
     the wrong app is worse than typing the exe name the model wrote (run
     20261231: browser.exe -> AdsPower Browser, note.exe -> Git Release
     Notes). A word that names any app of a kind (browser, office, player) is
-    never resolved this way. Document shortcuts are dropped first."""
+    never resolved this way unless a Start Name or AppID is exactly that word.
+    Document shortcuts are dropped first."""
     q = _start_key(query)
     if not q:
-        return None
-    if q in GENERIC_APP_WORDS:
         return None
     rows = [
         (str(name or ""), str(appid or ""))
         for name, appid in apps
         if _is_app_row(str(name or ""), str(appid or ""))
     ]
+    # Exact first, before the kind-of-app words: `mail.exe` is Mail.
+    found = _pick_start_name(
+        [name for name, appid in rows if q == _start_key(appid) or q == _start_key(name)]
+    )
+    if found is not _NO_START_MATCH:
+        return found if isinstance(found, str) else None
+    if q in GENERIC_APP_WORDS:
+        return None
     found = _pick_start_name([name for name, appid in rows if q in (_start_key(appid), _start_key(name))])
     if found is not _NO_START_MATCH:
         return found if isinstance(found, str) else None

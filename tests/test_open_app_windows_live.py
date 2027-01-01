@@ -177,6 +177,21 @@ def test_a_real_app_still_matches_by_exe_name(query):
     assert focus.match_start_app(query, REAL_ROWS) is not None
 
 
+@pytest.mark.parametrize("query", ["Mail", "mail.exe", "Chat", "chat.exe", "Player", "player.exe"])
+def test_an_app_named_exactly_like_a_kind_of_app_is_still_found(query):
+    """`mail`, `chat` and `player` are words for a kind of app, but Mail, Chat
+    and Player are also apps: an exact Start Name or AppID wins over the
+    generic-word refusal (it used to return None before looking at any row)."""
+    from freefall.act import focus
+
+    rows = [
+        ("Mail", "Microsoft.WindowsMail_8wekyb3d8bbwe!App"),
+        ("Chat", "Microsoft.WindowsChat_8wekyb3d8bbwe!App"),
+        ("Player", "Microsoft.ZuneMusic_8wekyb3d8bbwe!App"),
+    ]
+    assert focus.match_start_app(query, rows) == query.split(".")[0].capitalize()
+
+
 def test_a_document_shortcut_is_never_the_start_name(monkeypatch):
     """`Git Release Notes`'s AppID is a .html file and `FAQ`'s is a URL: they
     are things to read, and the words they contain belong to no app. `notes`
