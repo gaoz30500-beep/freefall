@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from ..clock import SessionClock
@@ -20,6 +22,37 @@ from .mapping import Mapping
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 # A link or a draft names a resource, not an app to bring to the front.
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:(//)?")
+# A folder or a document names a resource too: `open "Downloads"` is not an
+# app, and must not become a Start-menu search that types the word into
+# whatever window has focus. `.exe` is not here: `open "calc.exe"` is an app.
+_DOC_SUFFIX = re.compile(
+    r"\.(txt|md|rtf|pdf|docx?|xlsx?|pptx?|csv|json|log|ini|ya?ml|png|jpe?g|gif|bmp|webp|svg|"
+    r"html?|url|chm|lnk|zip|7z|rar|tar|gz|mp3|mp4|avi|mkv|wav)$",
+    re.IGNORECASE,
+)
+
+
+def looks_like_path(text: str) -> bool:
+    """Is `open`'s text a folder or a file rather than an app to bring
+    forward? A link (`https:`, `mailto:`) is not: that is the scheme branch's
+    business. A separator, a `.`/`~` start, a document suffix, or a name that
+    exists in the run's directory or in the user's home (Downloads, Desktop,
+    下载) says yes. A bare app name (`msedge.exe`, `Microsoft Edge`) says no."""
+    t = (text or "").strip().strip('"')
+    if not t or _SCHEME.match(t):
+        return False
+    if "\\" in t or "/" in t:
+        return True
+    if t.startswith((".", "~")):
+        return True
+    if _DOC_SUFFIX.search(t):
+        return True
+    try:
+        if os.path.exists(t):
+            return True
+        return (Path.home() / t).exists()
+    except (OSError, ValueError):
+        return False
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -112,8 +145,17 @@ class Executor:
         """`open` without the app client. An app is brought to the front by
         its executable name when the front app can find it (Windows); a URL or
         a draft is still the app client's to open, and so is an app no window
-        of is running: nothing is guessed and nothing is typed."""
+        of is running: nothing is guessed and nothing is typed. A path (a
+        folder, a document) is neither an app nor a Start-menu search: it is
+        answered here and nothing is typed."""
         text = str(cmd.args.get("text", "")).strip()
+        if looks_like_path(text):
+            res.error = (
+                f'open "{text}" is a folder or a file, not an app: nothing was opened and nothing was typed. '
+                "This computer opens apps by their executable name; for a folder or a file, say so and let "
+                "the user open it."
+            )
+            return res
         if _SCHEME.match(text) or self.open_app_named is None:
             res.error = "open needs the Freefall app client"
             return res

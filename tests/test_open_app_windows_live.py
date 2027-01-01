@@ -52,12 +52,45 @@ def test_open_of_an_app_with_no_window_teaches_and_types_nothing():
     assert res.events == []
 
 
+@pytest.mark.parametrize("cmd", ['open "msedge.exe"', 'open "Microsoft Edge"', 'open "calc"'])
+def test_an_app_name_is_not_mistaken_for_a_folder_or_a_file(cmd):
+    seen = []
+    res = run(cmd, lambda name: seen.append(name) or (66064, 4020))
+    assert res.error is None and res.opened_app is not None
+    assert seen == [parse_line(cmd).args["text"]]
+
+
 @pytest.mark.parametrize("cmd", ['open "https://example.com"', 'open "mailto:user@example.com"'])
 def test_a_link_still_needs_the_app_client(cmd):
     # A link names a resource, not an app window: opening it is the client's.
     res = run(cmd, lambda name: (66064, 4020))
     assert res.error == "open needs the Freefall app client"
     assert res.soft_error is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'open "Downloads"',
+        'open "Desktop"',
+        'open "2027 plan.txt"',
+        'open "./build"',
+        'open "~"',
+        'open "report.pdf"',
+        'open "build\\\\out"',
+    ],
+)
+def test_a_folder_or_a_file_is_not_an_app_and_is_never_typed(cmd):
+    """A path is neither an app window nor a Start-menu name: answering it
+    here keeps `open "Downloads"` from becoming a Start search that types
+    "Downloads" into whatever window has focus (and from there, into the
+    not-a-running-app path that starts something)."""
+    seen = []
+    res = run(cmd, lambda name: seen.append(name) or None)
+    assert "is a folder or a file, not an app" in res.error
+    assert res.soft_error is False  # not the no-window answer: nothing is started
+    assert seen == []  # the app lookup was never asked
+    assert res.events == []
 
 
 def test_without_the_windows_lookup_open_keeps_needing_the_app_client():

@@ -509,6 +509,28 @@ def test_an_open_with_no_usable_window_takes_the_start_menu_path(monkeypatch):
     assert any("do not search Start yourself" in f for f in brain.feedback)
 
 
+def test_an_open_of_a_folder_or_a_file_never_reaches_the_start_search(monkeypatch):
+    """`open "Downloads"` is not an app with no window: nothing may be typed
+    into the Start search for it. It answers with an error and the run goes
+    on (the rest of the turn is not skipped)."""
+    from freefall.brain.loop import ActionTiming
+
+    brain, _front, asked, ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "Downloads"
+    )
+    brain.executor.live = True
+    brain.task = "open my downloads folder"
+    cmd = ok('open "Downloads"')
+    frame = brain.ring.newest()
+    t = ActionTiming(1, 1, cmd.raw, frame.t, frame.t, frame.t, frame.t, frame.t)
+    asyncio.run(brain._dispatch(cmd, t, frame))
+    assert asked == []  # no "start it from the Start menu" prompt
+    assert ran == ['open "Downloads"']  # no press win, no typing
+    assert "is a folder or a file, not an app" in (t.extra.get("error") or "")
+    assert t.extra.get("started_from_search") is None
+    assert '"Downloads" is a folder or a file, not an app' in brain.feedback[-1]
+
+
 def test_a_started_app_waits_for_a_fresh_screenshot():
     # The frame in the ring may still be the Start-menu search screen from
     # before the launch (runs 20261230-172347 / 174329): the next turn waits
