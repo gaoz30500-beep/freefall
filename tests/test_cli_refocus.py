@@ -726,6 +726,52 @@ def test_a_mouse_takeover_during_the_prompt_still_skips_without_refocusing():
     assert front.activated == []
 
 
+def test_a_mouse_move_queued_before_the_prompt_does_not_skip_the_answer():
+    """Run 20270101-144616: the Windows hook handed over 770 mouse moves late
+    (768 inside 0.6 ms) while a capture held the GIL, each stamped with the
+    moment its callback ran. That looked like a takeover made right after the
+    user answered y, so the line they approved was skipped: the search was
+    typed into the address bar and never submitted, and the planner repeated
+    it for two turns. A move made before the question was on screen cannot
+    answer it and is not a takeover."""
+    front = FakeFront()
+    brain, sink, ks, sent_front = cli_brain(front)
+
+    async def confirm(cmd, verdict):
+        front.front = TERMINAL  # the user is at the terminal answering y
+        brain.interrupt("user mouse_move", at=brain._asked_t - 3.0)  # the batch
+        return True
+
+    brain.gate.confirm = confirm
+    t = dispatch(brain, 'type "hello"')
+    assert t.extra.get("skipped") is None
+    assert sink.sent == [('type "hello"', False)]  # approved and typed
+
+
+def test_a_click_queued_before_the_prompt_is_still_a_takeover():
+    """A stale click may have landed somewhere, so it is not excused: the
+    line is skipped, as any other mouse takeover during the prompt."""
+    front = FakeFront()
+    brain, sink, ks, sent_front = cli_brain(front)
+
+    async def confirm(cmd, verdict):
+        brain.interrupt("user mouse_down", at=brain._asked_t - 3.0)
+        return True
+
+    brain.gate.confirm = confirm
+    t = dispatch(brain, 'type "hello"')
+    assert sink.sent == [] and t.extra["skipped"] == "interrupted"
+
+
+def test_a_mouse_move_with_no_prompt_asked_is_still_a_takeover():
+    """`_asked_t` is inf until a question is shown: a move then is the user
+    acting, not a queued batch, and it still takes over."""
+    front = FakeFront()
+    brain, sink, ks, sent_front = cli_brain(front)
+    brain.interrupt("user mouse_move", at=0.5)
+    assert brain.interrupted.is_set()
+
+
 def test_a_denied_line_sends_nothing_and_activates_nothing():
     front = FakeFront()
     brain, sink, ks, sent_front = cli_brain(front, answer=False)

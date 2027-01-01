@@ -3324,15 +3324,39 @@ class Brain:
     def interrupt(self, reason: str = "user input", keycode: int | None = None, at: float | None = None) -> None:
         """Called from the input monitor (on the loop) when the user takes
         over. `at`: time.monotonic when the key was pressed (None: now)."""
-        if reason == ANSWER_KEY and self._answers_prompt(keycode, time.monotonic() if at is None else at):
+        at = time.monotonic() if at is None else at
+        if reason == ANSWER_KEY and self._answers_prompt(keycode, at):
             # The user is typing the answer to a terminal confirmation (y,
             # Return), or its Return arrived late: not a takeover. The kill
             # switch (Esc twice) and a mouse takeover still stop the line.
             self._log("interrupt_ignored", reason=reason)
             return
-        if reason in PROMPT_MOUSE and self._holds_prompt_mouse(reason, time.monotonic() if at is None else at):
+        if self._stale_prompt_move(reason, at):
+            return
+        if reason in PROMPT_MOUSE and self._holds_prompt_mouse(reason, at):
             return
         self._takeover(reason)
+
+    def _stale_prompt_move(self, reason: str, at: float) -> bool:
+        """A pointer move the monitor handed over late and that happened before
+        the question was asked: a queued batch, not the user acting now.
+
+        Issue #3172 / run 20270101-144616: the Windows hook delivers a batch of
+        mouse moves after the fact (770 of them, 768 inside 0.6 ms) while a
+        capture holds the GIL, and each was stamped with the moment its
+        callback ran. The move then looked like a takeover made right after the
+        user answered y, and the line they had just approved was skipped — the
+        search was typed but never submitted, and the planner repeated it. A
+        move made before the question was on screen answers nothing and cannot
+        hijack an answer, so it is not a takeover. A click is not excused: a
+        stale click may still have landed somewhere, and a move seen while no
+        question was asked (no prompt yet: `_asked_t` is inf) is still a
+        takeover."""
+        asked = self._asked_t
+        if reason != "user mouse_move" or not math.isfinite(asked) or at >= asked:
+            return False
+        self._log("interrupt_ignored", reason=reason, why="queued_before_prompt")
+        return True
 
     def _holds_prompt_mouse(self, reason: str, at: float) -> bool:
         """Issue #2997: hold a pointer move or the first click made while the
