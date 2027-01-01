@@ -468,11 +468,17 @@ BROWSER_EXES = frozenset(
     {
         "msedge",
         "chrome",
+        "chromium",
         "firefox",
         "brave",
         "opera",
         "vivaldi",
-        "chromium",
+        "arc",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "tor",
+        "duckduckgo",
         "360se",
         "360chrome",
         "qqbrowser",
@@ -481,6 +487,41 @@ BROWSER_EXES = frozenset(
         "quark",
     }
 )
+# What a task calls a browser in words (`open "Microsoft Edge"`,
+# `open "Google Chrome"`): a display name is not an executable name, so
+# BROWSER_EXES cannot answer for it. A word that is a browser's name here can
+# only make the guard stand aside (it accepts the new window), never reject
+# one, so an over-wide word costs nothing. A kind word is not here: `browser`
+# and 浏览器 name any browser, which is exactly the case the guard exists for
+# (the search shows a web page and no app was named).
+BROWSER_WORDS = frozenset(
+    {
+        "edge",
+        "chrome",
+        "chromium",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "arc",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "duckduckgo",
+    }
+)
+
+
+def _asked_for_a_browser(app: str) -> bool:
+    """Did the task ask for a browser? By its executable name (`msedge.exe`)
+    or by its display name (`Microsoft Edge`, `Google Chrome`): the fallback
+    this guard sits in runs for a display-name request too (the lookup by
+    title failed), and the browser it starts is the app that was asked for,
+    not a web result."""
+    if _exe_key(app) in BROWSER_EXES:
+        return True
+    flat = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(app).lower())
+    return any(word in flat for word in BROWSER_WORDS)
 
 
 async def _new_window_is_a_web_result(front_app, pid: int, app: str) -> bool:
@@ -489,9 +530,11 @@ async def _new_window_is_a_web_result(front_app, pid: int, app: str) -> bool:
     index does not know, and that page's browser window is as new as a
     started app's. Only a browser is judged here: an app whose window title
     differs from its Start name (终端 vs "Windows PowerShell") is still taken,
-    as before. Unknown (no bundle_id, or it cannot be read): not a web
-    result, so nothing changes."""
-    if _exe_key(app) in BROWSER_EXES:
+    as before. A browser the task asked for is the app, not a result. Unknown
+    (no bundle_id, or it cannot be read): not a web result, so nothing changes
+    — the old behaviour, and an unreadable process name is no proof of a page.
+    """
+    if _asked_for_a_browser(app):
         return False  # the browser was asked for
     reader = getattr(front_app, "bundle_id", None)
     if not callable(reader):
@@ -7851,6 +7894,7 @@ class Brain:
         answered_in = self._answered_in
         app_name = name or app
         unverified = False  # a new window that does not name the app was seen
+        web_pid: int | None = None  # the web result already judged once
         for _ in range(START_APP_WAIT_TRIES):
             if self.killswitch.stopped:
                 return False
@@ -7883,6 +7927,13 @@ class Brain:
                         # of typing into a web page.
                         if await _new_window_is_a_web_result(self.front_app, front, app):
                             unverified = True
+                            if web_pid == front:
+                                # The same browser page, judged again: the
+                                # search showed a web result and no app is
+                                # coming. Waiting the rest of START_APP_WAIT_TRIES
+                                # only reads the same pid 60 more times.
+                                break
+                            web_pid = front
                         else:
                             pid, via = front, "new_window"
                     elif await self._front_title_matches(app_name):

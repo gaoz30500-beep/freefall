@@ -640,6 +640,50 @@ def test_another_apps_new_window_is_still_taken(monkeypatch):
     assert brain._refocus_target == 5555
 
 
+def test_a_browser_named_by_its_display_name_is_the_app_not_a_web_result(monkeypatch):
+    """A task writes `open "Microsoft Edge"` too, and the fallback runs for a
+    display-name request as well (the title lookup failed). `_exe_key` of a
+    display name is `microsoft edge`, which is in neither BROWSER_EXES nor the
+    exe the window reports: the guard called the asked-for Edge a Bing result
+    and left the run with no target."""
+    for asked, exe in (("Microsoft Edge", "msedge.exe"), ("Google Chrome", "chrome.exe")):
+        brain, front, _asked, _ran = real_brain(
+            monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q, a=asked: a
+        )
+        front.bundle_id = lambda pid, e=exe: e
+        line = f'open "{asked}"'
+        assert asyncio.run(brain._start_from_search(ok(line), brain.ring.newest())) is True, asked
+        assert brain._refocus_target == 5555, asked
+
+
+def test_a_kind_word_is_still_a_web_result(monkeypatch):
+    """`open "浏览器"` names any browser, so a browser that comes forward is
+    the search's web page, not the app: it stays no target."""
+    brain, front, _asked, _ran = real_brain(
+        monkeypatch, answer=True, started_pid=5555, lookup=lambda name: None, finder=lambda q: "浏览器"
+    )
+    front.bundle_id = lambda pid: "chrome.exe"
+    assert asyncio.run(brain._start_from_search(ok('open "浏览器"'), brain.ring.newest())) is False
+    assert brain._refocus_target is None
+
+
+def test_a_web_result_seen_twice_ends_the_wait_early(monkeypatch):
+    """The page that stays in front is judged again on the next poll: no app
+    is coming, so the wait ends instead of reading the same pid 60 times."""
+    brain, front, _asked, _ran = real_brain(
+        monkeypatch, answer=True, started_pid=7777, lookup=lambda name: None, finder=lambda q: "Ghost"
+    )
+    reads = []
+
+    def bundle(pid):
+        reads.append(pid)
+        return "chrome.exe"
+
+    front.bundle_id = bundle
+    assert asyncio.run(brain._start_from_search(ok('open "Ghost"'), brain.ring.newest())) is False
+    assert len(reads) <= 3, reads  # not START_APP_WAIT_TRIES = 60
+
+
 def test_a_started_app_waits_for_a_fresh_screenshot():
     # The frame in the ring may still be the Start-menu search screen from
     # before the launch (runs 20261230-172347 / 174329): the next turn waits
