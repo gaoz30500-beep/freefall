@@ -566,9 +566,12 @@ SAME_LINE_HARD_LIMIT = 20
 # one keypad key or one taskbar icon writes it a few times at the end of every
 # reply (run 20261231-123404: click 110 500 six times a turn for five turns),
 # so a limit per reply never fires; this one is never reset by a new reply.
-# Points are bucketed (SAME_POINT_GRID pixels), so click 110 500 and click
-# 111 500 are the same point, and a reply that writes no pointer action does
-# not clear the count (click, press esc, click is still the same point).
+# Points are bucketed (SAME_POINT_GRID pixels, rounded), so click 110 500 and
+# click 111 500 are the same point, and a reply that writes no pointer action
+# does not clear the count (click, press esc, click is still the same point).
+# The bucket is the whole key: the verb and the button are not in it, so
+# alternating left and right clicks, or a click and a drag started there, is
+# one point hammered rather than two counts (a drag is its start, x1 y1).
 SAME_POINT_LIMIT = 20
 SAME_POINT_GRID = 8
 # A key line the client held back because an earlier line of the same turn
@@ -10365,21 +10368,25 @@ class Brain:
         return cmd.as_written
 
     def _pointer_point_key(self, cmd: Command) -> str | None:
-        """A pointer action as "verb:point", the point bucketed to
-        SAME_POINT_GRID pixels, or None for any other line. `click 110 500`
-        and `click 111 500` are one key; so is a drag started there.
-        `_posted_pointer` is not used: the point the model wrote is what
-        repeats."""
+        """The point a pointer action names as "x y", each axis in
+        SAME_POINT_GRID-pixel buckets (rounded, so 110, 111 and 112 are one
+        bucket), or None for any other line. The verb and the button are left
+        out of the key: alternating left and right clicks at one point, or a
+        click and a drag started there, is one point hammered, so they cannot
+        split the count. A drag is its start (`x1 y1`); its end is the point
+        it moves to, not the one it is stuck on. `_posted_pointer` is not
+        used: the point the model wrote is what repeats."""
         if cmd.verb not in POINT_REPEAT_VERBS:
             return None
         args = cmd.args
+        x_key, y_key = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
         try:
-            x, y = float(args.get("x")), float(args.get("y"))
-        except (TypeError, ValueError):
+            x, y = float(args[x_key]), float(args[y_key])
+        except (KeyError, TypeError, ValueError):
             return None
-        bx, by = int(x // SAME_POINT_GRID), int(y // SAME_POINT_GRID)
-        button = args.get("button")
-        return f"{cmd.verb} {bx} {by}" + (f" {button}" if button else "")
+        if x != x or y != y:  # NaN: not a point
+            return None
+        return f"{round(x / SAME_POINT_GRID)} {round(y / SAME_POINT_GRID)}"
 
     def _same_line_stuck(self, cmd: Command) -> bool:
         """True when `cmd` is one more copy of the action line this reply has

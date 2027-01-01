@@ -168,6 +168,53 @@ def test_a_click_one_pixel_away_is_the_same_point():
     assert _clicks(backend) == SAME_POINT_LIMIT, result
 
 
+def test_the_point_buckets_round_so_a_jitter_stays_one_point():
+    """Bands are rounded, not floored: 110, 111 and 112 are one bucket, where
+    floor() split 111 from 112 (a one-pixel jitter that broke the count)."""
+    from freefall.brain.loop import SAME_POINT_GRID
+    from freefall.commands import Command
+
+    brain, _, _, _ = _live(["noop\n"], max_turns=1)
+    keys = {
+        brain._pointer_point_key(Command("click", {"x": x, "y": 500}, f"click {x} 500"))
+        for x in (110, 111, 112)
+    }
+    assert len(keys) == 1, keys
+    # Two buckets apart is not the same point.
+    far = Command("click", {"x": 110 + 2 * SAME_POINT_GRID, "y": 500}, "x")
+    assert brain._pointer_point_key(far) not in keys
+
+
+def test_a_drag_is_its_start_point_and_joins_a_click_there():
+    """`drag` names `x1 y1 x2 y2`, not `x y`: the point guard read nothing for
+    it, so a model dragging from one spot every turn was never caught. A drag
+    started at the point a click is stuck on is the same point."""
+    reply = "drag 110 500 200 600\nclick 111 500\n" * 3
+    brain, _, backend, _ = _live([reply] * 6, max_turns=6)
+    _each_action_takes(brain, 0.15, screen_moves=True)
+    result = asyncio.run(brain.run("drag the icon to the folder"))
+    dragged = len([e for e in backend.posted if e.kind == "drag"])
+    clicked = _clicks(backend)
+    # The drags before the cap plus the clicks before it are SAME_POINT_LIMIT
+    # pointer actions at one point, and the rest were skipped.
+    assert dragged + clicked == SAME_POINT_LIMIT, (dragged, clicked, result)
+
+
+def test_the_button_does_not_split_the_point():
+    """A left click, a right click and a double at one point are one point
+    hammered: the key leaves the button and the verb out."""
+    from freefall.commands import Command
+
+    brain, _, _, _ = _live(["noop\n"], max_turns=1)
+    keys = {
+        brain._pointer_point_key(Command("click", {"x": 110, "y": 500}, "click 110 500")),
+        brain._pointer_point_key(Command("click", {"x": 110, "y": 500, "button": "right"}, "r")),
+        brain._pointer_point_key(Command("double", {"x": 112, "y": 500}, "double 112 500")),
+        brain._pointer_point_key(Command("drag", {"x1": 111, "y1": 500, "x2": 900, "y2": 700}, "drag")),
+    }
+    assert keys == {"14 62"}, keys
+
+
 def test_a_key_between_the_copies_does_not_clear_the_point():
     """click, press esc, click is the same stuck point, not progress."""
     reply = "click 110 500\npress esc\n" * 3
