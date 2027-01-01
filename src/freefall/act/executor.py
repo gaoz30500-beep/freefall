@@ -30,14 +30,54 @@ _DOC_SUFFIX = re.compile(
     r"html?|url|chm|lnk|zip|7z|rar|tar|gz|mp3|mp4|avi|mkv|wav)$",
     re.IGNORECASE,
 )
+# The folder names users and plans use for the known folders. On a localized
+# Windows the folder on disk keeps its English name (下载 is displayed for
+# `Downloads`), so neither exists() nor Path.home()/name sees the word the
+# task wrote: `open "下载"` became a Start search.
+_KNOWN_FOLDERS = frozenset(
+    {
+        # English / the names on disk
+        "downloads",
+        "desktop",
+        "documents",
+        "pictures",
+        "videos",
+        "music",
+        "favorites",
+        "public",
+        "onedrive",
+        "my documents",
+        "my pictures",
+        "my music",
+        "my videos",
+        # Simplified Chinese (Explorer's display names)
+        "下载",
+        "桌面",
+        "文档",
+        "图片",
+        "视频",
+        "音乐",
+        "收藏夹",
+        "我的文档",
+        "我的图片",
+        "我的视频",
+        "我的音乐",
+        "最近使用",
+        "此电脑",
+        "网上邻居",
+    }
+)
 
 
 def looks_like_path(text: str) -> bool:
     """Is `open`'s text a folder or a file rather than an app to bring
     forward? A link (`https:`, `mailto:`) is not: that is the scheme branch's
-    business. A separator, a `.`/`~` start, a document suffix, or a name that
-    exists in the run's directory or in the user's home (Downloads, Desktop,
-    下载) says yes. A bare app name (`msedge.exe`, `Microsoft Edge`) says no."""
+    business. A separator, a `.`/`~` start, a document suffix, a known folder
+    name (Downloads, Desktop, 下载), or a name that exists in the run's
+    directory or in the user's home says yes. A bare app name (`msedge.exe`,
+    `Microsoft Edge`) says no — unless a folder of that name happens to sit in
+    the run's directory, which is accepted: a plan naming `notes` is far more
+    likely to mean a folder than an app, and Start is not typed into for it."""
     t = (text or "").strip().strip('"')
     if not t or _SCHEME.match(t):
         return False
@@ -46,6 +86,8 @@ def looks_like_path(text: str) -> bool:
     if t.startswith((".", "~")):
         return True
     if _DOC_SUFFIX.search(t):
+        return True
+    if t.lower() in _KNOWN_FOLDERS:
         return True
     try:
         if os.path.exists(t):

@@ -60,6 +60,20 @@ def test_an_app_name_is_not_mistaken_for_a_folder_or_a_file(cmd):
     assert seen == [parse_line(cmd).args["text"]]
 
 
+@pytest.mark.parametrize(
+    "name", ["下载", "桌面", "文档", "图片", "Downloads", "Desktop"]
+)
+def test_a_localized_folder_name_is_a_folder_not_an_app(name):
+    """Explorer shows `下载` for the folder named Downloads on disk, so
+    exists() and Path.home()/name see neither the word a plan writes nor a
+    directory: `open "下载"` used to become a Start search (and a web page)."""
+    from freefall.act.executor import looks_like_path
+
+    assert looks_like_path(name) is True
+    assert looks_like_path("msedge.exe") is False
+    assert looks_like_path("Microsoft Edge") is False
+
+
 @pytest.mark.parametrize("cmd", ['open "https://example.com"', 'open "mailto:user@example.com"'])
 def test_a_link_still_needs_the_app_client(cmd):
     # A link names a resource, not an app window: opening it is the client's.
