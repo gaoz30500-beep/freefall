@@ -8940,6 +8940,17 @@ class Brain:
                 and hint not in self.feedback
             ):
                 self.feedback.append(hint)
+            if res.skip_turn:
+                # The line could not be tried at all, and nothing is offered
+                # instead: a folder or a file named to `open`, which this
+                # computer opens by executable name. Nothing was sent, so
+                # nothing was refused; the rest of the turn is skipped, and no
+                # Start search is made (a folder's name searches the web).
+                self._refused_turn = True
+                self._soft_turn = True  # nothing ran, and nothing may have
+                self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+                self._finish_timing(timing)
+                return
             if res.soft_error:
                 # The line had nothing to act on, so nothing ran and nothing may
                 # have run: this is not a refusal. The rest of the turn was

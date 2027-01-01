@@ -82,8 +82,15 @@ class ExecResult:
     unconfirmed: bool = False
     # True with `error`: the line had nothing to act on (no window of the app
     # is running), so nothing ran and nothing may have run. The brain skips
-    # the rest of the turn but does not stop the run.
+    # the rest of the turn but does not stop the run, and offers the Start
+    # menu for an app.
     soft_error: bool = False
+    # True with `error`: the line could not be tried at all and there is
+    # nothing to offer instead (a folder or a file named to `open`, which this
+    # computer opens apps by executable name). Like `soft_error` the brain
+    # skips the rest of the turn and does not stop the run, but no Start
+    # search is made: typing a folder's name into Start searches the web.
+    skip_turn: bool = False
     opened_app: str | None = None
     # A remote client's AX read-back for the line (its ack's "observed"):
     # untrusted app text, read only by the safety gate and the brain.
@@ -155,6 +162,10 @@ class Executor:
                 "This computer opens apps by their executable name; for a folder or a file, say so and let "
                 "the user open it."
             )
+            # Not a refusal: nothing was sent anywhere. The rest of the turn is
+            # skipped and the run goes on (a failed `open` would stop it), and
+            # no Start search is made for a folder's name.
+            res.skip_turn = True
             return res
         if _SCHEME.match(text) or self.open_app_named is None:
             res.error = "open needs the Freefall app client"

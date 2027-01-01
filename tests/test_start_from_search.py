@@ -530,6 +530,11 @@ def test_an_open_of_a_folder_or_a_file_never_reaches_the_start_search(monkeypatc
     assert "is a folder or a file, not an app" in (t.extra.get("error") or "")
     assert t.extra.get("started_from_search") is None
     assert '"Downloads" is a folder or a file, not an app' in brain.feedback[-1]
+    # Nothing was sent anywhere: this is not a refused line, so the run goes
+    # on instead of being stopped for it (a mutating line that failed stops
+    # the run).
+    assert brain.killswitch.stopped is False
+    assert brain._soft_turn is True
 
 
 def test_a_soft_error_turn_is_not_counted_as_a_refused_turn(monkeypatch):
@@ -552,6 +557,32 @@ def test_a_soft_error_turn_is_not_counted_as_a_refused_turn(monkeypatch):
     brain._soft_turn = False
     assert brain._repeat_check(None, result) is True
     assert result.status == "stuck"
+
+
+def test_three_folder_turns_do_not_stop_the_run_as_nothing_ran(monkeypatch):
+    """A folder named to `open` never reaches the screen, so the run may not
+    end on it as a refusal: three such turns used to stop the run (a failed
+    `open` is a mutating line that stops it)."""
+    brain, _front, asked, ran = real_brain(
+        monkeypatch,
+        answer=True,
+        started_pid=5555,
+        lookup=lambda name: None,
+        finder=lambda q: "Downloads",
+        script=['open "Downloads"\n'] * 3,
+        max_turns=3,
+    )
+    brain.executor.live = True
+    result = asyncio.run(brain.run("open my downloads folder"))
+    assert asked == []  # no Start search for a folder's name
+    assert ran and set(ran) == {'open "Downloads"'}  # nothing typed, nothing pressed
+    assert brain.killswitch.stopped is False
+    assert "nothing ran" not in (result.error or "")
+    assert result.status in ("max_turns", "stuck"), result
+    if result.status == "stuck":
+        # The same three lines in three turns: the repeat guard (#936), not a
+        # refusal, is what may end it.
+        assert "same actions" in (result.error or "")
 
 
 def test_declining_the_start_twice_ends_as_stuck_not_as_nothing_ran(monkeypatch):
